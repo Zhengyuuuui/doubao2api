@@ -6,6 +6,7 @@
 - 多账号号池调度（会话粘性、冷却、鉴权失败停用、大请求预算）
 - 控制台内完成 Cookie 获取、手机号登录、Cookie 保活、每日签到、模型管理、在线测试
 - 浏览器后端默认复用本机 Chrome 的调试端口（`9366`），可改端口，也支持回退内置 Chromium
+- 额外协议兼容：Anthropic `/v1/messages`、OpenAI Responses `/v1/responses`、通用工具调用桥（OpenAI / Anthropic tools）、图片识图（`image_url` / base64 / 远程链接）、CORS、思考强度模型后缀（`-nothink` / `-low` / `-medium` / `-high` / `-max` 等）、内置 MCP Server（`/mcp`）
 
 ## 快速开始
 
@@ -146,6 +147,86 @@ resp = client.chat.completions.create(
 | `pool.*` | 限流冷却、过载冷却、会话粘性、大请求预算 |
 | `keepalive.*` | Cookie 保活开关与周期 |
 | `checkin.*` | 签到开关、时间、场景 |
+| `reasoning_mode` | 思考过程输出格式：`reasoning_content`（默认）或 `think_tag`（`<think>...</think>` 内联在正文） |
+| `cors.enabled` / `cors.allow_origins` | `/v1/*` 与 `/responses` 的跨域配置，默认开启且允许 `*` |
+| `mcp.token` / `mcp.allow_public` / `mcp.exec_timeout_seconds` | 内置 MCP Server：未配 token 时仅限本机回环访问；Bash 超时默认 30 秒 |
+
+## 兼容协议与增强
+
+### 思考强度模型后缀
+
+任意已知模型名后可加后缀，自动映射为豆包思考强度档位（不改配置）：
+
+| 后缀 | 效果 |
+|---|---|
+| `-think` / `-thinking` | 强度 5（高），且思考过程以 `<think>` 标签输出 |
+| `-nothink` / `-no-think` | 强度 0（关闭思考） |
+| `-low` | 强度 3（低） |
+| `-medium` | 强度 4（中） |
+| `-high` | 强度 5（高） |
+| `-xhigh` | 强度 6（极高） |
+| `-max` | 强度 7（最高） |
+| `-auto` | 强度 8（自动） |
+
+例如 `deepseek-v4-flash-low`、`kimi-k3-nothink`；也可直接传请求字段 `reasoning_effort`：`none` / `low` / `medium` / `high` / `max` / `auto`。
+
+### Anthropic Messages：`POST /v1/messages`
+
+支持流式 / 非流式文本、`thinking` 块、`max_tokens` 输出上限、`tool_use` / `tool_result` 工具块，鉴权用 `x-api-key` 或 `Authorization: Bearer`。
+
+```bash
+curl -s http://127.0.0.1:8800/v1/messages \
+  -H 'x-api-key: <你的密钥>' -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4-flash","max_tokens":512,
+       "system":"你是助手","messages":[{"role":"user","content":"你好"}]}'
+```
+
+返回 `message_start` / `content_block_start` / `content_block_delta` / `message_delta` / `message_stop` 等事件（流式），`stop_reason` 为 `end_turn` / `max_tokens` / `tool_use`。
+
+### OpenAI Responses API：`POST /v1/responses`（别名 `/responses`）
+
+`input` 支持字符串或消息数组（含 `function_call` / `function_call_output`），支持 `instructions`、`tools`、`tool_choice`、`reasoning.effort`、`max_output_tokens`；支持流式事件（`response.created` / `response.output_text.delta` / `response.output_item.done` / `response.completed` 等）。
+
+```bash
+curl -s http://127.0.0.1:8800/v1/responses \
+  -H 'Authorization: Bearer <你的密钥>' -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4-flash","input":"你好","max_output_tokens":512}'
+```
+
+### 工具调用桥（OpenAI tools / Anthropic tools）
+
+豆包没有原生 function calling，网关采用「提示词协议 + 输出拦截」：
+
+- 请求带 `tools` 时，首轮会在输入前注入 `<available_tools>` 协议说明；
+- 模型按约定的 `<doubao_tool_call>{"name":...,"arguments":{...}}</doubao_tool_call>` 输出，网关解析为 OpenAI `tool_calls`（`finish_reason=tool_calls`）或 Anthropic `tool_use` 块，流式模式下自动过滤标签并零延迟透传普通文本；
+- 把 `role:"tool"` / `tool_result` 的结果回传后，网关会继续与模型多轮对话；
+- 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>` / Anthropic 的 `any` / `tool`。
+
+### 图片上传与识图
+
+在消息里带图片即可，网关会自动完成「抓取校验 → 上传豆包 ImageX → 注册为资源附件」四步：
+
+```jsonc
+{"model":"deepseek-v4-flash","messages":[{"role":"user","content":[
+  {"type":"text","text":"这张图是什么颜色？"},
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}
+]}]}
+```
+
+- 支持 `data:image/...;base64`、Anthropic `image` 块以及 `http(s)` 图片链接；
+- 单次最多 10 张、单张不超过 15MB，仅支持 PNG / JPEG / GIF / WebP；
+- 远程链接会校验解析 IP，禁止访问本机 / 内网地址。
+
+### 内置 MCP Server：`POST /mcp`
+
+JSON-RPC 2.0（Streamable HTTP）端点，提供 `Bash` / `Read` / `Write` / `List` 四个工具，路径限定在 `work_mode.workspace`（未配置时用临时目录 `doubao-mcp-workspace`）内执行，Bash 有超时控制。
+
+- 鉴权：配置 `mcp.token`（或环境变量 `DOUBAO2API_MCP_TOKEN`）后需携带 `Authorization: Bearer <token>`、`x-api-key` 或 `?token=`；未配置 token 时仅允许本机回环访问（除非显式 `mcp.allow_public=true`）。
+- 支持方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`。
+
+### CORS
+
+默认对 `/v1/*` 和 `/responses` 开启跨域：自动处理 `OPTIONS` 预检（`204`）、回显允许的 `Origin`、允许 `Authorization` / `Content-Type` / `x-api-key` / `anthropic-version` 等请求头。可通过 `cors.enabled=false` 关闭，或用 `cors.allow_origins` 限定来源。
 
 ## 接口一览
 
@@ -154,7 +235,10 @@ resp = client.chat.completions.create(
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/v1/pool/models` | 模型列表（含 `context_length`） |
-| POST | `/v1/pool/chat/completions` | 对话，支持 `stream` 与 `work_mode` |
+| POST | `/v1/pool/chat/completions` | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
+| POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
+| POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
+| POST/GET | `/mcp` | 内置 MCP Server（JSON-RPC 2.0） |
 
 多模态网页反代（laoin，见控制台「多模态」页）：
 

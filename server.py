@@ -15,7 +15,11 @@ import urllib.parse
 import urllib.request
 
 from config import model_list, resolve_model
-from doubao import AccumSink, QueueSink, build_body, conversation_key, pump
+from compat import (SYSTEM_FINGERPRINT, ToolStreamFilter, estimate_tokens, extract_tool_calls,
+                    filter_tool_calls_by_budget, max_runes_for_tokens, prepare_chat_meta,
+                    take_runes, tool_calls_payload_text)
+from doubao import AccumSink, QueueSink, build_body, conversation_key, msg_text, pump
+import vision
 from pool import Pool
 from util import (atoi_safe, format_reward, local_midnight_epoch, logf, mask_key,
                   new_uuid, num_of, parse_retry_after, random_hex, run_sign,
@@ -24,9 +28,12 @@ from util import (atoi_safe, format_reward, local_midnight_epoch, logf, mask_key
 MAX_BODY_BYTES = 32 << 20
 
 
-def _chunk_sse(id_, created, delta, finish):
+def _chunk_sse(id_, created, delta, finish, model=""):
     chunk = {"id": id_, "object": "chat.completion.chunk", "created": created,
              "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    if model:
+        chunk["model"] = model
+        chunk["system_fingerprint"] = SYSTEM_FINGERPRINT
     return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
 
 
@@ -491,7 +498,7 @@ class Server:
             self.pool.unbind_sticky(conv)
         return self.pool.pick(tried, large)
 
-    def _pick_and_forward(self, req, body, conv_key, large):
+    def _pick_and_forward(self, req, body, conv_key, large, make_body=None):
         max_attempts = min(self.pool.length(), 3)
         tried = set()
         for _ in range(max_attempts):
@@ -500,13 +507,23 @@ class Server:
                 break
             name = h.name_str()
             tried.add(name)
-            if large:
-                self.pool.note_large(name)
             acct = self.accs.get(name)
             if not acct:
                 self.pool.note_auth_failure(name, "account missing")
                 continue
-            status, retry, resp, msg = self._forward(req, body, acct)
+            body_bytes = body
+            if make_body is not None:
+                try:
+                    body_bytes = make_body(acct)
+                except Exception as e:
+                    self._log("build_body_error acct=%s err=%s", name, str(e)[:160])
+                    return None, None, {"status": 400, "message": str(e)[:300]}
+                if (self.cfg["pool"]["large_request_bytes"] > 0
+                        and len(body_bytes) >= self.cfg["pool"]["large_request_bytes"]):
+                    large = True
+            if large:
+                self.pool.note_large(name)
+            status, retry, resp, msg = self._forward(req, body_bytes, acct)
             if retry:
                 continue
             if status == 200 and resp is not None:
@@ -531,6 +548,16 @@ class Server:
             yield "data: [DONE]\n\n"
             return
 
+        meta = req.get("_meta") or {}
+        display_model = meta.get("display_model") or req.get("model", "")
+        think_tag = bool(meta.get("think_tag"))
+        max_tokens = meta.get("max_tokens") or 0
+        tools = meta.get("tools") or []
+        tool_choice = meta.get("tool_choice") or "auto"
+        include_usage = bool(meta.get("include_usage"))
+        prompt_tokens = meta.get("prompt_tokens") or 0
+        tool_filter = ToolStreamFilter(tools, "call_") if (tools and tool_choice != "none") else None
+
         sink = QueueSink()
 
         def worker():
@@ -543,15 +570,48 @@ class Server:
 
         threading.Thread(target=worker, daemon=True).start()
 
-        conv_key = self._conv_key(req, raw)
-        id_ = "chatcmpl-" + short_hash(conv_key)
+        conv_key = self._conv_key(req, raw, key_id)
+        id_ = "chatcmpl-" + short_hash(conv_key + new_uuid())
         created = int(time.time())
+
+        def chunk(delta, finish=None):
+            return _chunk_sse(id_, created, delta, finish, display_model)
+
         hb = self.cfg["upstream"]["heartbeat_seconds"]
         wrote = False
+        saw_raw_text = False
+        saw_finish = False
+        hit_max = False
+        think_opened = False
         finish_reason = "stop"
         last_hb = time.monotonic()
+        max_runes = max_runes_for_tokens(max_tokens)
+        used_runes = 0
+        emitted_text = []
+        emitted_reason = []
 
-        while True:
+        def close_think():
+            nonlocal think_opened
+            if think_opened:
+                think_opened = False
+                return chunk({"content": "\n</think>\n\n"})
+            return ""
+
+        def apply_budget(text_part):
+            nonlocal used_runes, hit_max
+            if max_runes <= 0:
+                used_runes += len(text_part)
+                return text_part, False
+            rem = max_runes - used_runes
+            if rem <= 0:
+                return "", True
+            part, used, cut = take_runes(text_part, rem)
+            used_runes += used
+            return part, cut
+
+        yield chunk({"role": "assistant", "content": ""})
+
+        while not hit_max:
             try:
                 ev = sink.q.get(timeout=0.2)
             except queue.Empty:
@@ -568,24 +628,111 @@ class Server:
 
             kind = ev[0]
             if kind == "text":
-                wrote = True
-                yield _chunk_sse(id_, created, {"content": ev[1]}, None)
+                if ev[1]:
+                    saw_raw_text = True
+                chunk_text = ev[1]
+                if tool_filter is not None:
+                    chunk_text = tool_filter.feed(chunk_text)
+                part, cut = apply_budget(chunk_text)
+                if part:
+                    ct = close_think()
+                    if ct:
+                        yield ct
+                    wrote = True
+                    emitted_text.append(part)
+                    yield chunk({"content": part})
+                if cut:
+                    hit_max = True
             elif kind == "reason":
-                yield _chunk_sse(id_, created, {"reasoning_content": ev[1]}, None)
+                part, cut = apply_budget(ev[1])
+                if part:
+                    emitted_reason.append(part)
+                    if think_tag:
+                        if not think_opened:
+                            think_opened = True
+                            yield chunk({"content": "<think>\n"})
+                        yield chunk({"content": part})
+                    else:
+                        yield chunk({"reasoning_content": part})
+                if cut:
+                    hit_max = True
             elif kind == "conv":
                 self._set_conv(conv_key, ev[1], ev[2])
             elif kind == "finish":
-                if ev[1] != 1 and not sink.final_text and ev[2]:
-                    wrote = True
-                    yield _chunk_sse(id_, created, {"content": ev[2]}, None)
+                saw_finish = True
+                brief = ev[2] if len(ev) > 2 else ""
+                if brief and not wrote and not saw_raw_text:
+                    chunk_text = brief
+                    if tool_filter is not None:
+                        chunk_text = tool_filter.feed(chunk_text)
+                    part, cut = apply_budget(chunk_text)
+                    if part:
+                        ct = close_think()
+                        if ct:
+                            yield ct
+                        wrote = True
+                        emitted_text.append(part)
+                        yield chunk({"content": part})
+                    if cut:
+                        hit_max = True
 
-        if not wrote and not sink.final_text:
-            yield _chunk_sse(id_, created, {"content": "(空响应)"}, None)
-        yield _chunk_sse(id_, created, {}, finish_reason)
+        ct = close_think()
+        if ct:
+            yield ct
+
+        raw_calls = []
+        tool_calls = []
+        if tool_filter is not None and not hit_max:
+            rem_part, calls = tool_filter.flush()
+            if rem_part:
+                part, cut = apply_budget(rem_part)
+                if part:
+                    wrote = True
+                    emitted_text.append(part)
+                    yield chunk({"content": part})
+                if cut:
+                    hit_max = True
+            raw_calls = calls
+            if hit_max:
+                tool_calls = []
+            else:
+                tool_calls, used_runes, tc_cut = filter_tool_calls_by_budget(calls, max_runes, used_runes)
+                if tc_cut:
+                    hit_max = True
+
+        full_text = "".join(emitted_text)
+        reason_str = "".join(emitted_reason)
+        if not saw_finish:
+            err_chunk = json.dumps({"error": {"message": "上游流未收到结束事件即关闭 (unexpected EOF)",
+                                              "type": "api_error", "code": "upstream_stream_error"}},
+                                   ensure_ascii=False)
+            yield "data: " + err_chunk + "\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
+        for idx, tc in enumerate(tool_calls):
+            yield chunk({"tool_calls": [{
+                "index": idx, "id": tc["id"], "type": "function",
+                "function": {"name": tc["name"], "arguments": tc["arguments"]}}]})
+        if tool_calls:
+            finish_reason = "tool_calls"
+        elif hit_max:
+            finish_reason = "length"
+        elif not wrote and not full_text and not reason_str and not hit_max:
+            yield chunk({"content": "(空响应)"})
+        yield chunk({}, finish_reason)
+        if include_usage:
+            comp_tok = estimate_tokens(full_text + reason_str + tool_calls_payload_text(tool_calls))
+            usage_chunk = {"id": id_, "object": "chat.completion.chunk", "created": created,
+                           "model": display_model, "choices": [],
+                           "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": comp_tok,
+                                     "total_tokens": prompt_tokens + comp_tok}}
+            yield "data: " + json.dumps(usage_chunk, ensure_ascii=False) + "\n\n"
         yield "data: [DONE]\n\n"
         latency = int((time.time() - started) * 1000)
-        self._log("ok acct=%s stream=true latency=%dms chars=%d", name, latency, len(sink.final_text))
-        self.record_usage(key_id, req.get("model", ""), len(sink.final_text), 200, latency, conv_key, name, "")
+        self._log("ok acct=%s model=%s stream=true finish=%s latency=%dms chars=%d",
+                  name, display_model, finish_reason, latency, len(full_text))
+        self.record_usage(key_id, display_model, len(full_text), 200, latency, conv_key, name or "", "")
 
     def chat_whole(self, req, raw, key_id):
         """非流式号池 chat，返回 (payload_dict, err)。"""
@@ -596,10 +743,12 @@ class Server:
             return None, str(e)
         if err:
             return None, err.get("message", "")
-        conv_key = self._conv_key(req, raw)
+        conv_key = self._conv_key(req, raw, key_id)
         return self._whole_body(resp, conv_key, name, req, started, key_id)
 
     def _whole_body(self, resp, conv_key, name, req, started, key_id):
+        meta = req.get("_meta") or {}
+        display_model = meta.get("display_model") or req.get("model", "")
         sink = AccumSink()
         try:
             pump(resp, sink)
@@ -607,22 +756,86 @@ class Server:
             return None, "上游流读取失败: %s" % e
         if sink.conv[0]:
             self._set_conv(conv_key, sink.conv[0], sink.conv[1])
-        text = sink.final_text
-        if not text:
+        if not sink.saw_finish:
+            return None, "上游流未收到结束事件即关闭 (unexpected EOF)"
+        raw_text = sink.final_text
+        brief = sink.finish[1] if sink.finish else ""
+        if not raw_text:
+            raw_text = brief
+        raw_reason = "".join(sink.reason)
+        if not raw_text and not raw_reason:
             return None, "上游没有返回内容"
+
+        tools = meta.get("tools") or []
+        tool_choice = meta.get("tool_choice") or "auto"
+        text = raw_text
+        raw_calls = []
+        if tools and tool_choice != "none":
+            text, raw_calls = extract_tool_calls(text, tools, "call_")
+        extracted_text = text
+        reasoning = raw_reason
+        tool_calls = list(raw_calls)
+        finish_reason = "stop"
+        max_tokens = meta.get("max_tokens") or 0
+        budget = max_runes_for_tokens(max_tokens)
+        if budget > 0:
+            rem = budget
+            r_part, r_used, r_cut = take_runes(reasoning, rem)
+            reasoning = r_part
+            rem -= r_used
+            if r_cut:
+                text = ""
+                tool_calls = []
+                finish_reason = "length"
+            else:
+                t_part, t_used, t_cut = take_runes(text, rem)
+                text = t_part
+                rem -= t_used
+                if t_cut:
+                    tool_calls = []
+                    finish_reason = "length"
+                elif raw_calls:
+                    tool_calls, _, tc_cut = filter_tool_calls_by_budget(raw_calls, budget, budget - rem)
+                    if tc_cut:
+                        finish_reason = "length"
+
+        message = {"role": "assistant", "content": text}
+        if tool_calls:
+            if finish_reason != "length":
+                finish_reason = "tool_calls"
+            if text == "":
+                message["content"] = None
+            message["tool_calls"] = [{
+                "id": tc["id"], "type": "function",
+                "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                for tc in tool_calls]
+        if reasoning:
+            if meta.get("think_tag"):
+                message["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + text
+            else:
+                message["reasoning_content"] = reasoning
+
+        comp_tok = estimate_tokens(text + reasoning + tool_calls_payload_text(tool_calls))
+        if finish_reason == "length" and max_tokens > 0:
+            att = estimate_tokens(extracted_text + raw_reason + tool_calls_payload_text(raw_calls))
+            if att > comp_tok:
+                comp_tok = att
+            comp_tok = min(comp_tok, max_tokens)
+        prompt_tokens = meta.get("prompt_tokens") or 0
         payload = {
-            "id": "chatcmpl-" + short_hash(conv_key),
+            "id": "chatcmpl-" + short_hash(conv_key + new_uuid()),
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": req.get("model", ""),
-            "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": text},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "model": display_model,
+            "system_fingerprint": SYSTEM_FINGERPRINT,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": comp_tok,
+                      "total_tokens": prompt_tokens + comp_tok},
         }
         latency = int((time.time() - started) * 1000)
-        self._log("ok acct=%s stream=false latency=%dms chars=%d", name, latency, len(text))
-        self.record_usage(key_id, req.get("model", ""), len(text), 200, latency, conv_key, name, "")
+        self._log("ok acct=%s model=%s stream=false finish=%s latency=%dms chars=%d",
+                  name, display_model, finish_reason, latency, len(text))
+        self.record_usage(key_id, display_model, len(text), 200, latency, conv_key, name or "", "")
         return payload, None
 
     def _work_mode_of(self, req):
@@ -642,42 +855,71 @@ class Server:
             return flag.strip().lower() in ("1", "true", "yes", "on", "work")
         return bool(flag)
 
-    def _conv_key(self, req, raw):
-        """会话键按模式隔离：网页对话与工作模式不能共用同一个上游会话
-        （跨模式复用 conversation_id 会让上游一直不返回内容）。"""
-        return ("work:" if self._work_mode_of(req) else "chat:") + conversation_key(req, raw)
+    def _conv_key(self, req, raw, key_id=""):
+        """会话键：按模式隔离（网页对话 / 工作模式不共用上游会话），并按 API 密钥隔离租户。"""
+        base = ("work:" if self._work_mode_of(req) else "chat:") + conversation_key(req, raw)
+        kid = str(key_id or "").strip()
+        return ("k:%s|%s" % (kid, base)) if kid else base
 
     def run_chat(self, req, raw, key_id):
-        """返回 (resp, acct_name, err)。"""
-        model_key = resolve_model(self.cfg, req.get("model"))
-        effort = (req.get("reasoning_effort") or "").strip()
+        """解析模型后缀/思考强度/工具/图片并选号转发。返回 (resp, acct_name, err)。
+
+        元信息写入 req["_meta"]，供各协议输出层（OpenAI / Anthropic / Responses）使用。
+        """
+        meta = prepare_chat_meta(self, req)
+        model_key = meta["model_key"]
         wm = self.cfg["work_mode"]
         work = self._work_mode_of(req)
         mem_profile, win_size = wm["memory_profile"], wm["total_window_size"]
-        mp = self._model_param_for(req.get("model", ""), model_key)
+        mp = self._model_param_for(meta["base_model"], model_key)
+        if not mp:
+            mp = self._model_param_for(req.get("model", ""), model_key)
         if mp:
             if mp.get("memory_profile"):
                 mem_profile = mp["memory_profile"]
             if mp.get("total_window_size"):
                 win_size = mp["total_window_size"]
-        conv_key = self._conv_key(req, raw)
+        conv_key = self._conv_key(req, raw, key_id)
         st = self._get_conv(conv_key)
 
-        body = build_body(req, model_key, {
+        base_opts = {
             "bot_id": wm["bot_id"], "mode_id": wm["mode_id"],
-            "reasoning_effort": effort or wm["reasoning_effort"],
+            "reasoning_effort": meta["effort"],
             "memory_profile": mem_profile, "total_window": win_size,
             "enable_sandbox": wm["enable_sandbox"], "workspace": wm["workspace"],
             "device_name": "USER", "local_app_id": "582478",
             "local_device_id": "", "work_mode": work,
             "conversation_id": st.get("conversation_id", ""),
             "flatten": self.cfg["upstream"]["flatten_history"],
-        })
-        body_bytes = body.encode("utf-8")
-        large = (self.cfg["pool"]["large_request_bytes"] > 0
-                 and len(body_bytes) >= self.cfg["pool"]["large_request_bytes"])
+            "tools": meta["tools"], "tool_choice": meta["tool_choice"],
+            "images": [], "agent_tools": False,
+        }
 
-        resp, name, err = self._pick_and_forward(req, body_bytes, conv_key, large)
+        msgs = req.get("messages") or []
+        all_refs = vision.extract_image_refs(msgs, False)
+        if all_refs:
+            last_refs = vision.extract_image_refs(msgs, True)
+            refs = last_refs if st.get("conversation_id") else all_refs[-vision.MAX_IMAGES_PER_REQUEST:]
+            if refs:
+                inputs = vision.prepare_image_inputs(refs)
+            else:
+                inputs = []
+
+            def make_body(acct):
+                uploaded = []
+                if inputs:
+                    chat_url = self._build_url(acct)
+                    uploaded = vision.upload_images(self.cfg, acct, chat_url, inputs)
+                opts = dict(base_opts, images=uploaded)
+                return build_body(req, model_key, opts).encode("utf-8")
+
+            resp, name, err = self._pick_and_forward(req, None, conv_key, False, make_body=make_body)
+        else:
+            body = build_body(req, model_key, base_opts)
+            body_bytes = body.encode("utf-8")
+            large = (self.cfg["pool"]["large_request_bytes"] > 0
+                     and len(body_bytes) >= self.cfg["pool"]["large_request_bytes"])
+            resp, name, err = self._pick_and_forward(req, body_bytes, conv_key, large)
         if err:
             return None, name, err
         return resp, name, None

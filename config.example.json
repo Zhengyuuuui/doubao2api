@@ -34,6 +34,18 @@
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.32.6"
   },
   "accounts": [],
+  "reasoning_mode": "reasoning_content",
+  "cors": {
+    "enabled": true,
+    "allow_origins": [
+      "*"
+    ]
+  },
+  "mcp": {
+    "token": "",
+    "allow_public": false,
+    "exec_timeout_seconds": 30
+  },
   "default_model": "deepseek-v4-flash",
   "models": [
     "auto",

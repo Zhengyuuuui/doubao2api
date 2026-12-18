@@ -11,14 +11,80 @@ import json
 import os
 import time
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from laoin.unified_server import create_app
 from laoin.chrome_launcher import DEFAULT_CDP_URL
 from config import load_config, model_list
+from compat import (anthropic_error, anthropic_stream_gen, anthropic_to_internal,
+                    anthropic_whole_response, mcp_authorized, mcp_handle,
+                    responses_stream_gen, responses_to_internal,
+                    responses_whole_response)
 from server import Server
 from util import logf, mask_key, random_hex
+
+
+def _wrap_cors(app, cfg):
+    """给 /v1/* 与 /responses 加 CORS（预检 + 响应头），纯 ASGI 包装不影响 SSE 流式。"""
+    cors = cfg.get("cors") or {}
+    enabled = bool(cors.get("enabled", True))
+    origins = [str(o).strip() for o in (cors.get("allow_origins") or ["*"]) if str(o).strip()]
+
+    async def wrapped(scope, receive, send):
+        if scope.get("type") != "http" or not enabled:
+            return await app(scope, receive, send)
+        path = scope.get("path", "")
+        is_cors_path = path.startswith("/v1/") or path == "/responses"
+        if not is_cors_path:
+            return await app(scope, receive, send)
+        headers = {}
+        for k, v in (scope.get("headers") or []):
+            headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+        origin = headers.get("origin")
+        if not origin:
+            return await app(scope, receive, send)
+        allowed = ""
+        for o in origins:
+            if o == "*":
+                allowed = "*"
+                break
+            if o.rstrip("/").lower() == origin.rstrip("/").lower():
+                allowed = origin
+                break
+        preflight = scope.get("method") == "OPTIONS" and bool(headers.get("access-control-request-method"))
+        if not allowed:
+            if preflight:
+                await send({"type": "http.response.start", "status": 403,
+                            "headers": [(b"content-length", b"0")]})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            return await app(scope, receive, send)
+        extra = [(b"access-control-allow-origin", allowed.encode("latin-1"))]
+        if allowed != "*":
+            extra.append((b"vary", b"Origin"))
+        if preflight:
+            req_headers = headers.get("access-control-request-headers") or \
+                "Authorization, Content-Type, X-API-Key, Anthropic-Version"
+            hdr = extra + [
+                (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
+                (b"access-control-allow-headers", req_headers.encode("latin-1")),
+                (b"access-control-max-age", b"86400"),
+                (b"content-length", b"0"),
+            ]
+            await send({"type": "http.response.start", "status": 204, "headers": hdr})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send2(message):
+            if message.get("type") == "http.response.start":
+                hs = list(message.get("headers") or []) + extra
+                message = dict(message, headers=hs)
+            await send(message)
+
+        return await app(scope, receive, send2)
+
+    return wrapped
 
 
 def build_app():
@@ -462,4 +528,70 @@ def build_app():
         srv._save_keys()
         return {"ok": True, "id": kid}
 
-    return app, srv
+    # ---------- 兼容协议：Anthropic /v1/messages、OpenAI Responses、内置 MCP ----------
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request):
+        key_id = _pool_auth(request)
+        try:
+            areq = await request.json()
+        except Exception:
+            return JSONResponse(anthropic_error(400, "请求体不是合法 JSON"), status_code=400)
+        if not isinstance(areq, dict) or not areq.get("messages"):
+            return JSONResponse(anthropic_error(400, "messages 不能为空"), status_code=400)
+        try:
+            ireq = anthropic_to_internal(areq, cfg)
+        except ValueError as e:
+            return JSONResponse(anthropic_error(400, str(e)), status_code=400)
+        raw = json.dumps(ireq, ensure_ascii=False).encode("utf-8")
+        if ireq.get("stream"):
+            return StreamingResponse(anthropic_stream_gen(srv, ireq, raw, key_id),
+                                     media_type="text/event-stream")
+        status, payload = await asyncio.to_thread(anthropic_whole_response, srv, ireq, raw, key_id)
+        return JSONResponse(payload, status_code=status)
+
+    @app.post("/v1/responses")
+    @app.post("/responses")
+    async def openai_responses(request: Request):
+        key_id = _pool_auth(request)
+        try:
+            rreq = await request.json()
+        except Exception:
+            return JSONResponse({"error": {"message": "请求体不是合法 JSON", "type": "invalid_request_error",
+                                           "code": "bad_json"}}, status_code=400)
+        try:
+            ireq = responses_to_internal(rreq if isinstance(rreq, dict) else {}, cfg)
+        except ValueError as e:
+            return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error",
+                                           "code": "bad_input"}}, status_code=400)
+        raw = json.dumps(ireq, ensure_ascii=False).encode("utf-8")
+        if ireq.get("stream"):
+            return StreamingResponse(responses_stream_gen(srv, ireq, raw, key_id),
+                                     media_type="text/event-stream")
+        status, payload = await asyncio.to_thread(responses_whole_response, srv, ireq, raw, key_id)
+        return JSONResponse(payload, status_code=status)
+
+    @app.post("/mcp")
+    @app.get("/mcp")
+    async def mcp_endpoint(request: Request):
+        tok = _bearer(request) or (request.query_params.get("token") or "").strip()
+        if not mcp_authorized(cfg, tok, _is_loopback(request)):
+            return JSONResponse({"jsonrpc": "2.0", "error": {
+                "code": -32001, "message": "MCP 端点仅限本机或携带 mcp.token 访问"}}, status_code=403)
+        if request.method == "GET":
+            return Response(status_code=200, media_type="text/event-stream")
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"jsonrpc": "2.0", "error": {"code": -32700, "message": "parse error"}})
+        if isinstance(body, dict):
+            logf("mcp_rpc method=%s", body.get("method", ""))
+        if isinstance(body, dict) and body.get("method") == "tools/call":
+            status, payload = await asyncio.to_thread(mcp_handle, cfg, body)
+        else:
+            status, payload = mcp_handle(cfg, body)
+        if payload is None:
+            return Response(status_code=202)
+        return JSONResponse(payload, status_code=status)
+
+    wrapped = _wrap_cors(app, cfg)
+    return wrapped, srv
