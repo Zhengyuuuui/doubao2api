@@ -33,6 +33,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .browser_client import BrowserClient
+from .chrome_launcher import DEFAULT_CDP_URL, ensure_chrome
 from .qianwen_client import QIANWEN_MODELS, QianwenClient
 from .token_counter import SAFETY_FACTOR, count_messages_tokens, count_tokens
 from .tool_calling import (
@@ -434,6 +435,13 @@ def create_app(
 
                 if client.is_ready or client.needs_captcha:
                     _recovery["attempts"] = 0
+                    if client.is_ready:
+                        _browser["ready_once"] = True
+                    continue
+
+                # 本次启动后从未登录成功：用户在浏览器窗口里手动扫码登录，
+                # 此时重启只会关掉登录窗口，必须跳过。
+                if not _browser.get("ready_once"):
                     continue
 
                 # Alive, not ready, no captcha flag -> likely stuck failure trail.
@@ -461,7 +469,12 @@ def create_app(
             _watchdog["task"] = None
 
     async def _start_browser():
-        """启动浏览器（网页反代后端）。返回 (client, error)。"""
+        """启动浏览器（网页反代后端）。返回 (client, error)。
+
+        默认连接本机 Chrome 的调试端口（DOUBAO_CDP_URL，默认 9366），复用用户
+        现有 Chrome，不再占用一份内置 Chromium。端口没开时才用本机 Chrome 拉起；
+        连不上再回退到内置 Chromium（DOUBAO_ALLOW_BUNDLED=false 可关掉回退）。
+        """
         existing = _browser.get("client")
         if existing is not None and existing.is_ready:
             return existing, None
@@ -470,15 +483,42 @@ def create_app(
             "DOUBAO_BROWSER_DATA",
             os.path.join(os.path.expanduser("~"), ".doubao_browser"),
         )
-        client = BrowserClient(headless=headless, user_data_dir=user_data_dir)
+        cdp_url = os.environ.get("DOUBAO_CDP_URL", DEFAULT_CDP_URL).strip()
+        chrome_profile = os.environ.get(
+            "DOUBAO_CHROME_PROFILE",
+            os.path.join(os.path.expanduser("~"), ".doubao_chrome"),
+        )
+        autolaunch = os.environ.get("DOUBAO_CDP_AUTOLAUNCH", "true").lower() != "false"
+        if cdp_url and autolaunch:
+            ok, why = ensure_chrome(cdp_url, chrome_profile)
+            if ok:
+                log.info("Chrome CDP 就绪（%s）: %s", why, cdp_url)
+            else:
+                log.warning("Chrome CDP 不可用（%s），回退内置 Chromium", why)
+                cdp_url = ""
+        client = BrowserClient(headless=headless, user_data_dir=user_data_dir,
+                              cdp_url=cdp_url)
         try:
             await client.start()
         except Exception as e:
-            log.error("浏览器启动失败（网页反代不可用，号池网关不受影响）: %s", e)
-            return None, str(e)
+            allow_bundled = os.environ.get("DOUBAO_ALLOW_BUNDLED", "true").lower() != "false"
+            if cdp_url and allow_bundled:
+                log.warning("连接 Chrome(%s) 失败（%s），回退内置 Chromium", cdp_url, e)
+                client = BrowserClient(headless=headless, user_data_dir=user_data_dir)
+                try:
+                    await client.start()
+                except Exception as e2:
+                    log.error("浏览器启动失败（网页反代不可用，号池网关不受影响）: %s", e2)
+                    return None, str(e2)
+            else:
+                log.error("浏览器启动失败（网页反代不可用，号池网关不受影响）: %s", e)
+                return None, str(e)
         _browser["client"] = client
+        _browser["ready_once"] = client.is_ready
+        # 暴露给同进程的其他路由（如号池侧「导入浏览器登录态」读取 Cookie）
+        app.state.browser = client
         if client.is_ready:
-            log.info("Browser client ready (already logged in)")
+            log.info("Browser client ready (already logged in), cdp=%s", client.cdp_url or "-")
         else:
             log.warning("Browser not logged in. Visit /admin to scan QR code.")
         if _watchdog["task"] is None:
@@ -487,12 +527,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Ensure browser_client logs are visible
-        logging.getLogger("doubao2api.browser_client").setLevel(logging.INFO)
-        logging.getLogger("doubao2api.browser_client").addHandler(logging.StreamHandler())
+        # 浏览器/启动器日志走 INFO，方便排查 Chrome 9366 连接与登录问题
+        for name in ("laoin.browser_client", "laoin.chrome_launcher",
+                     "laoin.unified_server", "doubao_unified", "doubao2api.browser_client"):
+            lg = logging.getLogger(name)
+            lg.setLevel(logging.INFO)
+            if not lg.handlers:
+                lg.addHandler(logging.StreamHandler())
 
         # 网页反代（浏览器）默认不启动，除非显式设置 DOUBAO_AUTO_START_BROWSER=true
         _browser["client"] = None
+        app.state.browser = None
         if os.environ.get("DOUBAO_AUTO_START_BROWSER", "false").lower() == "true":
             await _start_browser()
 
@@ -803,17 +848,45 @@ def create_app(
         _check_auth(request)
         _stop_watchdog()
         client = _browser.pop("client", None)
+        _browser.pop("ready_once", None)
+        app.state.browser = None
         if client:
             await client.stop()
         return {"ok": True}
+
+    @app.post("/admin/browser/restart")
+    async def browser_restart(request: Request):
+        """重载浏览器：手动扫码登录后调用，持久化 Profile 会保留登录态。
+
+        关闭再开启等价操作，用于把 is_ready 标志刷新为最新登录状态。
+        """
+        _check_auth(request)
+        _stop_watchdog()
+        old = _browser.pop("client", None)
+        _browser.pop("ready_once", None)
+        app.state.browser = None
+        if old:
+            try:
+                await old.stop()
+            except Exception as e:
+                log.warning("关闭旧浏览器实例失败: %s", e)
+        c, err = await _start_browser()
+        if err:
+            return {"ok": False, "error": err[:200]}
+        return {"ok": True, "logged_in": c.is_ready, "needs_captcha": c.needs_captcha}
 
     @app.get("/admin/browser/status")
     async def browser_status(request: Request):
         _check_auth(request)
         client = _browser.get("client")
+        target = os.environ.get("DOUBAO_CDP_URL", DEFAULT_CDP_URL)
         if client is None:
-            return {"running": False, "logged_in": False}
-        return {"running": True, "logged_in": client.is_ready, "needs_captcha": client.needs_captcha}
+            return {"running": False, "logged_in": False,
+                    "mode": "cdp" if target else "bundled", "cdp_url": target}
+        return {"running": True, "logged_in": client.is_ready,
+                "needs_captcha": client.needs_captcha,
+                "mode": "cdp" if client.cdp_url else "bundled",
+                "cdp_url": client.cdp_url or ""}
 
     @app.get("/health")
     async def health():

@@ -6,15 +6,15 @@ import os
 from util import parse_dur
 
 DEFAULT_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.30.1")
+                      "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.32.6")
 
 DEFAULT_UPSTREAM_QUERY = {
     "aid": "582478", "real_aid": "582478", "channel": "win",
-    "client_platform": "pc_client", "device_platform": "desktop",
-    "doubao_device_platform": "desktop", "doubao_pc_version": "2.30.1",
-    "pc_version": "2.30.1", "pkg_type": "release_version", "language": "zh",
+    "client_platform": "pc_client", "device_platform": "web",
+    "doubao_device_platform": "desktop", "doubao_pc_version": "2.32.6",
+    "pc_version": "2.32.6", "pkg_type": "release_version", "language": "zh",
     "region": "CN", "sys_region": "CN", "runtime": "web",
-    "runtime_version": "3.37.4", "samantha_web": "1",
+    "runtime_version": "3.42.0", "samantha_web": "1",
     "use-olympus-account": "1", "version_code": "20800",
     "web_platform": "desktop", "chromium_version": "147.0.7727.149",
 }
@@ -85,6 +85,11 @@ def load_config(path):
     ck.setdefault("hour", 9)
     ck.setdefault("scene", "pc_incentive_task_mvp_v3")
 
+    ka = c.setdefault("keepalive", {})
+    ka.setdefault("enabled", True)
+    ka.setdefault("interval", "6h")
+    ka.setdefault("warmup", "60s")
+
     # 校验账号
     for i, a in enumerate(c["accounts"]):
         if not a.get("name"):
@@ -100,7 +105,11 @@ def load_config(path):
             "overload_cooldown": parse_dur(pool["overload_cooldown"], 15),
             "sticky_ttl": parse_dur(pool["sticky_ttl"], 600),
             "large_window": parse_dur(pool["large_window"], 120),
+            "large_budget": max(0, int(pool["large_budget"] or 0)),
+            "deterministic": bool(pool["deterministic"]),
         }
+        c["_keepalive_sec"] = max(60, parse_dur(ka["interval"], 21600))
+        c["_keepalive_warmup"] = max(5, parse_dur(ka["warmup"], 60))
     except ValueError as e:
         raise ValueError(str(e))
 

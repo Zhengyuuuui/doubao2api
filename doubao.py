@@ -56,6 +56,18 @@ def build_body(req, model_key, o):
         if parts:
             text = "\n".join(parts) + "\n用户：" + last_user
 
+    work = bool(o.get("work_mode"))
+    agent_tools = bool(o.get("agent_tools"))
+    if work and not agent_tools:
+        # 纯 API 模式禁止模型去调豆包内置沙箱/本地设备，否则会卡在等一个不存在的
+        # 本地连接上（表现为「出了点问题，请稍后重试」）
+        if not o.get("conversation_id"):
+            text = ("[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、"
+                    "技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，"
+                    "直接把完整回答与代码输出在当前回复正文中。\n\n") + text
+        text = text + ("\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/交付工具，"
+                       "不要创建外部文件或后台等待，请直接把完整回答与代码输出在当前回复正文中。")
+
     msg_id = new_uuid()
     local_conv = "local_" + random_digits(16)
     now_ms = int(time.time() * 1000)
@@ -92,7 +104,6 @@ def build_body(req, model_key, o):
         }],
     }
 
-    work = bool(o.get("work_mode"))
     mode = 2 if work else 0
     opt = {
         "create_time_ms": now_ms,
@@ -124,7 +135,10 @@ def build_body(req, model_key, o):
         "reasoning_effort": o.get("reasoning_effort", ""),
         "mode_id": o.get("mode_id", ""),
     }
-    init_ext["agent_task_param"] = json.dumps(task_param, ensure_ascii=False)
+    if agent_tools:
+        # 仅显式开启本地 Agent 桥接时才下发本地桌面任务参数；普通 API 模式下切不可下发，
+        # 否则豆包会尝试连接不存在的本地设备，表现为长时间无输出或「出了点问题」。
+        init_ext["agent_task_param"] = json.dumps(task_param, ensure_ascii=False)
     opt["conversation_init_ext"] = init_ext
 
     opt["model_config"] = {
@@ -148,51 +162,114 @@ def build_body(req, model_key, o):
     }
 
     if work:
-        shared = [o["workspace"]] if o.get("workspace") else []
-        client_opt = {
-            "enable_sandbox": o.get("enable_sandbox", False),
-            "os": "Windows",
-            "shared_folder_path": shared,
-            "agent_workspace": {
-                "agent_workspace": o.get("workspace", ""),
-                "local_skill_paths": [],
-            },
-            "client_env_id": new_uuid(),
-            "sandbox_id": "sandbox-" + new_uuid(),
-            "sandbox_auth_type": 1,
-        }
-        gtp = {
-            "action": 0,
-            "thread_local_message_id": [msg_id],
-            "client_option": client_opt,
-            "runtime_type": 2,
-            "agent_task_param": task_param,
-            "agent_task_param_change": {
-                "runtime_changed": False, "device_changed": False,
-                "sandbox_auth_type_changed": False,
-            },
-            "need_modify_conversation": False,
-            "task_input_json": json.dumps({
-                "agents_md": {"files": [], "state": 2},
-                "schema_version": 1,
-                "home_dir": home_dir(o.get("workspace", "")),
-                "project_context": {},
-                "localConnectors": [],
-            }, ensure_ascii=False),
-        }
-        opt["general_task_param"] = gtp
-        opt["ext"] = {
-            "general_task_param": json.dumps(gtp, ensure_ascii=False),
+        opt_ext = {
             "use_deep_think": "10001",
             "agent_mode": "1",
             "is_finish": "1",
             "conversation_init_option": '{"need_ack_conversation":true}',
             "commerce_credit_config_enable": "0",
         }
+        top_ext = {
+            "use_deep_think": "10001",
+            "agent_mode": "1",
+            "collection_id": "",
+            "is_finish": "1",
+            "commerce_credit_config_enable": "0",
+            "conversation_init_option": '{"project_id":"","need_ack_conversation":true}',
+            "sub_conv_firstmet_type": "1",
+        }
+        if agent_tools:
+            shared = [o["workspace"]] if o.get("workspace") else []
+            client_opt = {
+                "enable_sandbox": o.get("enable_sandbox", False),
+                "os": "Windows",
+                "shared_folder_path": shared,
+                "agent_workspace": {
+                    "agent_workspace": o.get("workspace", ""),
+                    "local_skill_paths": [],
+                },
+                "client_env_id": new_uuid(),
+                "sandbox_id": "deferred-sandbox-" + new_uuid(),
+                "workspace": o.get("workspace", ""),
+                "sandbox_auth_type": 1,
+                "sandbox_env_id": new_uuid(),
+            }
+            gtp = {
+                "action": 0,
+                "thread_local_message_id": [msg_id],
+                "client_option": client_opt,
+                "runtime_type": 2,
+                "agent_task_param": task_param,
+                "agent_task_param_change": {
+                    "runtime_changed": False, "device_changed": False,
+                    "sandbox_auth_type_changed": False,
+                },
+                "need_modify_conversation": False,
+                "task_input_json": json.dumps({
+                    "agents_md": {"files": [], "state": 2},
+                    "schema_version": 1,
+                    "home_dir": home_dir(o.get("workspace", "")),
+                    "project_context": {},
+                    "localConnectors": [],
+                }, ensure_ascii=False),
+            }
+            opt["general_task_param"] = gtp
+            opt_ext["general_task_param"] = json.dumps(gtp, ensure_ascii=False)
+            gtp_top = {
+                "action": 0,
+                "thread_local_message_id": [msg_id],
+                "client_option": client_opt,
+                "runtime_type": 2,
+                "agent_task_param": task_param,
+                "server_do_compare": True,
+                "task_input_json": json.dumps({
+                    "agents_md": {"files": [], "state": 2},
+                    "schema_version": 1,
+                    "home_dir": home_dir(o.get("workspace", "")),
+                    "project_context": {},
+                    "pwsh_version": "7.6.4",
+                    "localConnectors": [],
+                }, ensure_ascii=False),
+            }
+            top_ext["general_task_param"] = json.dumps(gtp_top, ensure_ascii=False)
+        opt["ext"] = opt_ext
+        body["ext"] = top_ext
+
+    option_defaults = {
+        "click_clear_context": False,
+        "collect_id": "",
+        "connector_info_list": [],
+        "disable_sse_cache": False,
+        "edit_query_id": [],
+        "from_suggest": False,
+        "is_ai_playground": False,
+        "is_audio": False,
+        "is_from_click_option": False,
+        "is_from_click_softlink": False,
+        "is_regen": False,
+        "is_replace": False,
+        "is_select_text": False,
+        "message_from": 0,
+        "no_replace_for_regen": False,
+        "queue_client_state": {"queue_enabled": True, "queue_is_empty": True, "queue_submit_mode": 2},
+        "recovery_option": {"is_recovery": False, "append_sse_event_scene": 0},
+        "regen_instruction": "",
+        "regen_query_id": [],
+        "related_deleted_message_ids": {},
+        "resend_for_regen": False,
+        "scene_type": 0,
+        "select_text_action": "",
+        "send_message_scene": "",
+        "shared_app_id": "",
+        "shared_app_name": "",
+        "tts_switch": False,
+    }
+    for k, v in option_defaults.items():
+        opt.setdefault(k, v)
 
     body["option"] = opt
     body["user_context"] = []
-    if "ext" not in opt:
+    if "ext" not in body:
         body["ext"] = {"use_deep_think": "10001", "is_finish": "1"}
     return json.dumps(body, ensure_ascii=False)
 
@@ -251,6 +328,23 @@ def pump(lines, sink):
                         t = tb.get("streaming_title") or tb.get("finish_title") or ""
                         if t:
                             sink.on_reasoning(t)
+        elif ev in ("STREAM_MSG_NOTIFY", "MSG_NOTIFY"):
+            # 首段正文可能以「消息通知」形式下发（content.content_block），
+            # 后续增量才走 STREAM_CHUNK / CHUNK_DELTA
+            if not d:
+                return
+            for b in ((d.get("content") or {}).get("content_block") or []):
+                bt = b.get("block_type")
+                content = b.get("content") or {}
+                if bt == 10000:
+                    tb = content.get("text_block") or {}
+                    if not saw_chunk_delta[0] and tb.get("text"):
+                        sink.on_text(tb["text"])
+                elif bt == 10040:
+                    tb = content.get("thinking_block") or {}
+                    t = tb.get("streaming_title") or tb.get("finish_title") or ""
+                    if t:
+                        sink.on_reasoning(t)
         elif ev == "SSE_ACK":
             if d:
                 ack = d.get("ack_client_meta") or {}

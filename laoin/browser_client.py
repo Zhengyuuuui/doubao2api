@@ -25,6 +25,8 @@ import httpx
 from playwright.async_api import BrowserContext, Page, async_playwright
 from playwright_stealth import Stealth
 
+from .chrome_launcher import cdp_alive
+
 log = logging.getLogger(__name__)
 
 DOUBAO_URL = "https://www.doubao.com"
@@ -37,9 +39,13 @@ DEFAULT_BOT_ID = "7338286299411103781"
 class BrowserClient:
     """Manages Playwright for login and in-browser fetch for API calls."""
 
-    def __init__(self, headless: bool = True, user_data_dir: Optional[str] = None):
+    def __init__(self, headless: bool = True, user_data_dir: Optional[str] = None,
+                 cdp_url: Optional[str] = None):
         self.headless = headless
         self.user_data_dir = user_data_dir
+        # 非空时连接用户自己的 Chrome（--remote-debugging-port），不再下载/启动内置 Chromium
+        self.cdp_url = (cdp_url or "").strip()
+        self._browser = None
         self._playwright = None
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
@@ -142,9 +148,29 @@ class BrowserClient:
             except OSError as exc:
                 log.warning("Could not remove stale profile lock %s: %s", lock_path, exc)
 
+    async def _attach_chrome(self):
+        """连接用户已在运行的 Chrome（沿用它的登录态和标签页，不新起浏览器）。"""
+        log.info("Connecting over CDP: %s", self.cdp_url)
+        self._browser = await self._playwright.chromium.connect_over_cdp(self.cdp_url)
+        self._context = (self._browser.contexts[0] if self._browser.contexts
+                         else await self._browser.new_context())
+        self._page = None
+        for page in self._context.pages:
+            try:
+                if "doubao.com" in (page.url or ""):
+                    self._page = page
+                    break
+            except Exception:
+                continue
+        if self._page is None:
+            self._page = await self._context.new_page()
+        if "doubao.com" not in (self._page.url or ""):
+            await self._page.goto(CHAT_URL, wait_until="load", timeout=60000)
+
     async def start(self):
         """Launch browser, navigate to Doubao, init httpx client."""
-        log.info("Starting BrowserClient (headless=%s)", self.headless)
+        log.info("Starting BrowserClient (headless=%s, cdp=%s)", self.headless,
+                 self.cdp_url or "-")
         self._playwright = await async_playwright().start()
 
         launch_args = [
@@ -154,7 +180,9 @@ class BrowserClient:
             "--no-sandbox",
         ]
 
-        if self.user_data_dir:
+        if self.cdp_url:
+            await self._attach_chrome()
+        elif self.user_data_dir:
             self._clear_stale_profile_locks(self.user_data_dir)
             self._context = await self._playwright.chromium.launch_persistent_context(
                 self.user_data_dir,
@@ -199,17 +227,26 @@ class BrowserClient:
         if self._http:
             await self._http.aclose()
             self._http = None
-        if self._context:
-            try:
-                await self._context.close()
-            except Exception:
-                pass
-        if self._playwright:
-            try:
-                await self._playwright.stop()
-            except Exception:
-                pass
+        if self.cdp_url:
+            # 连的是用户自己的 Chrome：只断开连接，绝不关标签页/浏览器
+            if self._playwright:
+                try:
+                    await self._playwright.stop()
+                except Exception:
+                    pass
+        else:
+            if self._context:
+                try:
+                    await self._context.close()
+                except Exception:
+                    pass
+            if self._playwright:
+                try:
+                    await self._playwright.stop()
+                except Exception:
+                    pass
         self._context = None
+        self._browser = None
         self._playwright = None
         self._page = None
         self._ready = False
@@ -222,12 +259,19 @@ class BrowserClient:
         """Check if browser process is still responsive."""
         if not self._page or not self._context:
             return False
+        if self.cdp_url:
+            # 连的是用户自己的 Chrome：用调试端口探活，别在页面里执行 JS
+            # （新标签页正在导航时 evaluate 会报 execution context destroyed）
+            return cdp_alive(self.cdp_url, timeout=3)
         try:
             result = await asyncio.wait_for(
                 self._page.evaluate("1+1"), timeout=5
             )
             return result == 2
         except Exception as e:
+            msg = str(e)
+            if "Execution context was destroyed" in msg or "navigat" in msg.lower():
+                return True
             log.warning("Browser health check failed: %s", e)
             return False
 
@@ -255,6 +299,16 @@ class BrowserClient:
 
         if btn_count > 0:
             log.info("Not logged in - login button visible")
+            self._ready = False
+            return False
+
+        # 游客态也可能没有登录按钮：以 sessionid 为准
+        try:
+            names = {c["name"] for c in await self._context.cookies("https://www.doubao.com")}
+        except Exception:
+            names = set()
+        if "sessionid" not in names:
+            log.info("Not logged in - no sessionid cookie")
             self._ready = False
             return False
 
@@ -379,6 +433,38 @@ class BrowserClient:
         if await btn.count() > 0:
             await btn.click()
             await asyncio.sleep(2)
+
+    async def open_login_dialog(self) -> bool:
+        """在浏览器窗口里弹出登录框（手机号 / 验证码 / 扫码都走这个弹窗）。
+
+        返回 True 表示弹窗已弹出；False 表示页面没有登录按钮（多半已登录）。
+        """
+        if not self._page:
+            return False
+        btn = self._page.locator('button:has-text("登录")')
+        try:
+            if await btn.count() == 0:
+                return False
+            await self._trigger_login_dialog()
+            return True
+        except Exception as exc:
+            log.warning("open_login_dialog failed: %s", exc)
+            return False
+
+    async def recheck_login(self) -> bool:
+        """刷新页面并重新检测登录态（不重启浏览器，用于手机号登录完成后）。"""
+        if not self._page:
+            return False
+        try:
+            await self._page.reload(wait_until="load", timeout=30000)
+        except Exception as exc:
+            log.warning("recheck_login reload failed: %s", exc)
+        await asyncio.sleep(2)
+        try:
+            return bool(await self._check_login_state())
+        except Exception as exc:
+            log.error("recheck_login failed: %s", exc)
+            return False
 
 
     async def inject_cookies_and_reload(self, cookies: Dict[str, str]) -> bool:

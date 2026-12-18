@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """HTTP 层：协议转换、调度、密钥、额度、签到、模型、扫码 + 控制台后端（等价 internal/server/*.go）。"""
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -59,30 +60,33 @@ def _collect_quota(v, out):
             _collect_quota(child, out)
 
 
-def _collect_cookies(resp):
-    out = []
+def _set_cookie_of(resp):
+    """把响应的 Set-Cookie 压成请求头格式（只取 name=value）。"""
     try:
-        set_cookies = resp.headers.get_all("Set-Cookie") or []
+        values = resp.headers.get_all("Set-Cookie") or []
     except Exception:
-        set_cookies = []
-    for sc in set_cookies:
-        out.append(sc.split(";", 1)[0])
-    return "; ".join(out)
+        values = []
+    parts = []
+    for v in values:
+        nv = v.split(";", 1)[0].strip()
+        if nv and "=" in nv:
+            parts.append(nv)
+    return "; ".join(parts)
 
 
-def _map_qr_status(s):
-    s = (s or "").strip().lower()
-    if s in ("new", "1", "0", "waiting"):
-        return "waiting"
-    if s in ("scanning", "scanned", "2", "5"):
-        return "scanned"
-    if s in ("confirmed", "success", "3", "6"):
-        return "confirmed"
-    if s in ("expired", "4", "7"):
-        return "expired"
-    if s in ("canceled", "cancelled", "8"):
-        return "canceled"
-    return ""
+def _merge_cookies(old, new):
+    """按 name 合并 Cookie 串，new 覆盖 old，保留原有顺序。"""
+    items = {}
+    for src in (old or "", new or ""):
+        for chunk in src.split(";"):
+            chunk = chunk.strip()
+            if not chunk or "=" not in chunk:
+                continue
+            k, v = chunk.split("=", 1)
+            k = k.strip()
+            if k:
+                items[k] = v.strip()
+    return "; ".join("%s=%s" % (k, v) for k, v in items.items())
 
 
 class Server:
@@ -99,13 +103,20 @@ class Server:
         self.qr_sess = {}
         self.last_checkin = {}
         self.checkin_lock = threading.Lock()
+        self.last_keepalive = {}
+        self.keepalive_lock = threading.Lock()
+        self.keepalive_run_lock = threading.Lock()
         self.up_at = time.time()
         self.console_html = self._load_console_html()
 
         self._resync_accounts()
         self._load_keys()
+        self._load_keepalive_state()
+        threading.Thread(target=self._backfill_profiles, daemon=True).start()
         if cfg["checkin"].get("enabled"):
             threading.Thread(target=self._checkin_loop, daemon=True).start()
+        if cfg.get("keepalive", {}).get("enabled", True):
+            threading.Thread(target=self._keepalive_loop, daemon=True).start()
 
     # ---------- 路径 ----------
     def _base_dir(self):
@@ -331,8 +342,75 @@ class Server:
         return None
 
     def _status_payload(self):
-        return {"accounts": self.pool.stats(), "healthy": self.pool.healthy(),
+        out = []
+        for s in self.pool.stats():
+            item = dict(s)
+            a = self.accs.get(s.get("name", ""))
+            if a:
+                item["mobile"] = a.get("mobile", "")
+                item["nickname"] = a.get("nickname", "")
+            out.append(item)
+        return {"accounts": out, "healthy": self.pool.healthy(),
                 "total": self.pool.length()}
+
+    # ---------- 账号资料（脱敏手机号 / 昵称） ----------
+    PROFILE_URL = "https://accounts.doubao.com/passport/account/list/"
+
+    def _fetch_profile(self, cookie):
+        """从 passport 取当前登录账号的脱敏手机号与昵称；失败返回 {}。
+
+        这个接口不需要 a_bogus 签名，只要有 Cookie 就能读。
+        """
+        if not cookie:
+            return {}
+        q = {"aid": "497858", "language": "zh", "scene": "1", "multi_login": "1",
+             "account_sdk_source": "web", "device_platform": "web",
+             "os_type": "3", "terminal_type": "2"}
+        url = self.PROFILE_URL + "?" + urllib.parse.urlencode(q)
+        headers = {
+            "Accept": "application/json",
+            "Referer": "https://www.doubao.com/",
+            "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"),
+            "Cookie": cookie,
+        }
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            raw = urllib.request.urlopen(req, timeout=10).read(1 << 20)
+            d = json.loads(raw.decode("utf-8", "replace"))
+        except Exception as e:
+            self._log("profile_fetch_fail %s", str(e)[:100])
+            return {}
+        infos = ((d.get("data") or {}).get("user_infos") or [])
+        cur = next((x for x in infos if isinstance(x, dict) and x.get("current_user")),
+                   infos[0] if infos and isinstance(infos[0], dict) else None)
+        if not cur:
+            return {}
+        out = {}
+        if cur.get("mobile"):
+            out["mobile"] = str(cur["mobile"])
+        if cur.get("name"):
+            out["nickname"] = str(cur["name"])
+        return out
+
+    def _backfill_profiles(self):
+        """启动时给缺手机号的账号补一次资料。"""
+        try:
+            accounts = self._load_accounts_file()
+            dirty = False
+            for a in accounts:
+                if a.get("mobile") or not a.get("cookie"):
+                    continue
+                prof = self._fetch_profile(a["cookie"])
+                if prof:
+                    a.update(prof)
+                    dirty = True
+            if dirty:
+                self._save_accounts_file(accounts)
+                self._resync_accounts()
+                self._log("profile_backfill done")
+        except Exception as e:
+            self._log("profile_backfill_error %s", e)
 
     # ---------- 上游转发 ----------
     def _build_url(self, acct):
@@ -465,7 +543,7 @@ class Server:
 
         threading.Thread(target=worker, daemon=True).start()
 
-        conv_key = conversation_key(req, raw)
+        conv_key = self._conv_key(req, raw)
         id_ = "chatcmpl-" + short_hash(conv_key)
         created = int(time.time())
         hb = self.cfg["upstream"]["heartbeat_seconds"]
@@ -518,7 +596,8 @@ class Server:
             return None, str(e)
         if err:
             return None, err.get("message", "")
-        return self._whole_body(resp, None, name, req, started, key_id)
+        conv_key = self._conv_key(req, raw)
+        return self._whole_body(resp, conv_key, name, req, started, key_id)
 
     def _whole_body(self, resp, conv_key, name, req, started, key_id):
         sink = AccumSink()
@@ -546,11 +625,34 @@ class Server:
         self.record_usage(key_id, req.get("model", ""), len(text), 200, latency, conv_key, name, "")
         return payload, None
 
+    def _work_mode_of(self, req):
+        """单次请求用哪种模式：请求里的 work_mode 优先，否则用配置默认值。
+
+        同一账号同一 Cookie 两种模式通用，差别只在请求体（bot_id / mode_id /
+        conversation_mode / agent_mode / 沙箱参数），不需要另登一次。
+        """
+        flag = req.get("work_mode") if isinstance(req, dict) else None
+        if flag is None and isinstance(req, dict):
+            meta = req.get("metadata")
+            if isinstance(meta, dict):
+                flag = meta.get("work_mode")
+        if flag is None:
+            return bool(self.cfg["work_mode"]["enabled"])
+        if isinstance(flag, str):
+            return flag.strip().lower() in ("1", "true", "yes", "on", "work")
+        return bool(flag)
+
+    def _conv_key(self, req, raw):
+        """会话键按模式隔离：网页对话与工作模式不能共用同一个上游会话
+        （跨模式复用 conversation_id 会让上游一直不返回内容）。"""
+        return ("work:" if self._work_mode_of(req) else "chat:") + conversation_key(req, raw)
+
     def run_chat(self, req, raw, key_id):
         """返回 (resp, acct_name, err)。"""
         model_key = resolve_model(self.cfg, req.get("model"))
         effort = (req.get("reasoning_effort") or "").strip()
         wm = self.cfg["work_mode"]
+        work = self._work_mode_of(req)
         mem_profile, win_size = wm["memory_profile"], wm["total_window_size"]
         mp = self._model_param_for(req.get("model", ""), model_key)
         if mp:
@@ -558,7 +660,7 @@ class Server:
                 mem_profile = mp["memory_profile"]
             if mp.get("total_window_size"):
                 win_size = mp["total_window_size"]
-        conv_key = conversation_key(req, raw)
+        conv_key = self._conv_key(req, raw)
         st = self._get_conv(conv_key)
 
         body = build_body(req, model_key, {
@@ -567,7 +669,7 @@ class Server:
             "memory_profile": mem_profile, "total_window": win_size,
             "enable_sandbox": wm["enable_sandbox"], "workspace": wm["workspace"],
             "device_name": "USER", "local_app_id": "582478",
-            "local_device_id": "", "work_mode": wm["enabled"],
+            "local_device_id": "", "work_mode": work,
             "conversation_id": st.get("conversation_id", ""),
             "flatten": self.cfg["upstream"]["flatten_history"],
         })
@@ -610,6 +712,8 @@ class Server:
             if a:
                 item["device_id"] = a.get("device_id", "")
                 item["note"] = a.get("note", "")
+                item["mobile"] = a.get("mobile", "")
+                item["nickname"] = a.get("nickname", "")
             out.append(item)
         return {"accounts": out, "healthy": self.pool.healthy(), "total": self.pool.length()}
 
@@ -718,7 +822,7 @@ class Server:
             res["message"] = "今日已签到"
         elif code == 710010702:
             res["status"] = "no_campaign"
-            res["message"] = "当前无可用签到活动"
+            res["message"] = "签到活动不可用：上游 710010702 系统错误（活动下线或账号不在名单）"
         else:
             res["status"] = "error"
             res["message"] = truncate((message + msg).strip(), 120) or truncate(raw, 120)
@@ -736,6 +840,150 @@ class Server:
             out.append(r)
         return out
 
+    # ---------- Cookie 保活 ----------
+    KEEPALIVE_URL = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/"
+    KEEPALIVE_AUTH_CODES = (710012001, 710012002, 710012003)
+
+    def keepalive_state_path(self):
+        return os.environ.get("DOUBAO2API_KEEPALIVE_STATE",
+                              os.path.join(self._base_dir(), "keepalive_state.json"))
+
+    def _load_keepalive_state(self):
+        try:
+            with open(self.keepalive_state_path(), "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if isinstance(state, dict) and state.get("at"):
+                with self.keepalive_lock:
+                    self.last_keepalive = state
+        except (OSError, ValueError):
+            pass
+
+    def _save_keepalive_state(self, state):
+        path = self.keepalive_state_path()
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as e:
+            self._log("keepalive_state_save_error %s", e)
+
+    def _keepalive_one(self, name, acct):
+        """用账号 Cookie 打一个只读接口：续期会话，并把上游轮换的 Cookie 写回。"""
+        cookie = acct.get("cookie") or ""
+        if not cookie:
+            return {"name": name, "ok": False, "error": "无 Cookie"}
+        dev = acct.get("device_id") or short_hash(cookie)
+        u = urllib.parse.urlsplit(self.KEEPALIVE_URL)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        for k, v in self.cfg["upstream"]["query"].items():
+            q[k] = v
+        q["device_id"] = dev
+        url = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path,
+                                       urllib.parse.urlencode(q), u.fragment))
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Referer": "https://www.doubao.com/",
+                   "User-Agent": self.cfg["upstream"]["user_agent"], "Cookie": cookie}
+        req = urllib.request.Request(url, data=b"{}", headers=headers, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+            raw = resp.read(1 << 20)
+            status = resp.status
+            new_ck = _set_cookie_of(resp)
+        except urllib.error.HTTPError as e:
+            status = e.code
+            raw = e.read(1 << 20) if e.fp else b""
+            new_ck = _set_cookie_of(e)
+            if status in (401, 403):
+                self.pool.note_auth_failure(name, "登录态失效 HTTP %d" % status)
+                return {"name": name, "ok": False, "expired": True, "status": status,
+                        "error": "登录态失效 HTTP %d" % status}
+        except Exception as e:
+            return {"name": name, "ok": False, "error": str(e)[:120]}
+
+        # 上游对失效会话仍返回 HTTP 200，只在 body 里给业务错误码
+        body = {}
+        try:
+            body = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            code = body.get("code")
+            if code not in (None, 0, "0"):
+                msg = (body.get("msg") or body.get("message")
+                       or (body.get("error") or {}).get("message") or ("上游 code=%s" % code))
+                expired = code in self.KEEPALIVE_AUTH_CODES
+                if expired:
+                    self.pool.note_auth_failure(name, str(msg)[:80])
+                return {"name": name, "ok": False, "expired": expired, "status": status,
+                        "code": code, "error": str(msg)[:120]}
+
+        if new_ck:
+            merged = _merge_cookies(cookie, new_ck)
+            if merged and merged != cookie:
+                self._upsert_account_file(name, merged, acct.get("device_id", ""),
+                                          acct.get("web_id", ""), acct.get("note", ""),
+                                          acct.get("enabled", True))
+                self._log("keepalive_refresh name=%s fields=%d", name,
+                          len(new_ck.split("; ")))
+                return {"name": name, "ok": True, "refreshed": True, "status": status}
+        return {"name": name, "ok": True, "refreshed": False, "status": status}
+
+    def _keepalive_all(self):
+        """跑一轮保活；已有任务在跑时返回 None。"""
+        if not self.keepalive_run_lock.acquire(blocking=False):
+            self._log("keepalive_skip busy")
+            return None
+        try:
+            accounts = [a for a in self._load_accounts_file() if a.get("enabled", True)]
+            out = []
+            for a in accounts:
+                name = a.get("name", "")
+                try:
+                    res = self._keepalive_one(name, a)
+                except Exception as e:
+                    res = {"name": name, "ok": False, "error": str(e)[:120]}
+                out.append(res)
+                if not res.get("ok"):
+                    self._log("keepalive_fail name=%s err=%s", name, res.get("error", "")[:100])
+            ok = len([x for x in out if x.get("ok")])
+            self._log("keepalive_done ok=%d/%d", ok, len(out))
+            state = {"at": time.time(), "at_text": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "ok": ok, "total": len(out), "results": out}
+            with self.keepalive_lock:
+                self.last_keepalive = state
+            self._save_keepalive_state(state)
+            return out
+        finally:
+            self.keepalive_run_lock.release()
+
+    def _keepalive_loop(self):
+        interval = int(self.cfg.get("_keepalive_sec") or 21600)
+        warm = int(self.cfg.get("_keepalive_warmup") or 60)
+        wait = max(5, min(warm, interval))
+        self._log("keepalive_loop start interval=%ds first_run=%ds", interval, wait)
+        fails = 0
+        while True:
+            time.sleep(wait)
+            try:
+                res = self._keepalive_all()
+            except Exception as e:
+                self._log("keepalive_error %s", e)
+                res = None
+            if res is None:
+                wait = interval
+                continue
+            # 只有网络/5xx 这类可恢复失败才快速重试；登录态失效重试没意义
+            transient = [x for x in res if not x.get("ok") and not x.get("expired")]
+            if transient and fails < 3:
+                fails += 1
+                wait = min(600, interval)
+                self._log("keepalive_retry count=%d wait=%ds", len(transient), wait)
+            else:
+                fails = 0
+                wait = interval
+
     def _checkin_loop(self):
         hour = self.cfg["checkin"].get("hour") or 9
         if hour < 0 or hour > 23:
@@ -751,105 +999,141 @@ class Server:
 
     # ---------- 扫码 ----------
     def qr_start(self):
+        """生成扫码登录，复用 laoin 的完整流程。
+
+        裸调 get_qrcode 拿到的码属于匿名会话（没有 ttwid / csrf_token），
+        手机确认时上游会直接返回 2035「非法请求」，因此这里走
+        QRLogin：首页取基础 Cookie → csrf_token → get_qrcode → 轮询 → 跟进 redirect_url。
+        """
         cfg_qr = self.cfg["qr"]
-        if not cfg_qr.get("enabled") or not cfg_qr.get("get_url"):
+        if not cfg_qr.get("enabled"):
             return {"error": {"code": "qr_disabled", "type": "not_implemented",
                               "message": "扫码登录未启用"}}, 501
-        u = urllib.parse.urlsplit(cfg_qr["get_url"])
-        q = dict(urllib.parse.parse_qsl(u.query))
-        for k, v in cfg_qr["query"].items():
-            q[k] = v
-        url = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), u.fragment))
-        headers = {"User-Agent": self.cfg["upstream"]["user_agent"], "Referer": "https://www.doubao.com/"}
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            resp = urllib.request.urlopen(req, timeout=30)
-            raw = resp.read(1 << 20).decode("utf-8", "ignore")
-        except Exception as e:
-            return {"error": {"code": "qr_upstream", "type": "api_error",
-                              "message": "请求二维码失败: %s" % e}}, 502
 
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            payload = {}
-        data = payload.get("data") or {}
-        if data.get("error_code") or (not data.get("token") and not data.get("qrcode")):
-            msg = data.get("description") or payload.get("message") or truncate(raw, 200)
-            return {"error": {"code": "qr_rejected", "type": "api_error",
-                              "message": "上游拒绝生成二维码: %s" % msg}}, 502
+        from laoin.qr_login import QRLogin, QRStatus
 
-        token = data.get("token") or data.get("qrcode")
-        image = data.get("base64_image") or data.get("qrcode")
-        sess = {"id": random_hex(8), "token": token, "status": "waiting",
-                "image": image, "qrcode_url": data.get("qrcode_index_url", ""),
-                "created": time.time(), "message": "", "account": ""}
+        sid = random_hex(8)
+        state = {"id": sid, "qr": None, "status": "waiting", "message": "",
+                 "account": "", "cookies": {}, "created": time.time()}
+
+        def make_callbacks(qr):
+            def on_status(st, msg):
+                if msg == "qr_ready" or state.get("qr") is not qr:
+                    return
+                with self.qr_lock:
+                    if st == QRStatus.SCANNED:
+                        state["status"] = "scanned"
+                    elif st == QRStatus.EXPIRED:
+                        state["status"] = "expired"
+                        state["message"] = msg or "二维码已过期"
+                    elif st == QRStatus.ERROR:
+                        state["status"] = "error"
+                        state["message"] = msg or "登录失败"
+
+            def on_done(result):
+                if state.get("qr") is not qr:
+                    return
+                cookies = dict(result.cookies or {})
+                with self.qr_lock:
+                    state["cookies"] = cookies
+                if result.status == QRStatus.CONFIRMED and cookies:
+                    cookie = "; ".join("%s=%s" % (k, v) for k, v in cookies.items())
+                    name = "qr-" + random_hex(4)
+                    self._upsert_account_file(name, cookie, "", "", "扫码新增", True)
+                    with self.qr_lock:
+                        state["account"] = name
+                        state["status"] = "confirmed"
+                        state["message"] = ""
+                    self._log("qr_confirmed id=%s account=%s cookies=%d", sid, name, len(cookies))
+                else:
+                    if result.status != QRStatus.EXPIRED:
+                        self._log("qr_failed id=%s status=%s err=%s", sid,
+                                  getattr(result.status, "value", result.status),
+                                  (result.error or "")[:120])
+                    with self.qr_lock:
+                        if state["status"] != "confirmed":
+                            state["status"] = ("expired" if result.status == QRStatus.EXPIRED
+                                               else "error")
+                            state["message"] = result.error or state["message"] or "登录未完成"
+
+            return on_status, on_done
+
+        # 网络偶发超时/代理抖动时自动重试，避免一次抖动就让用户看到失败
+        image = ""
+        last_err = ""
+        for _attempt in range(3):
+            qr = QRLogin()
+            state["qr"] = qr
+            on_status, on_done = make_callbacks(qr)
+            qr.start(on_status=on_status, on_done=on_done)
+
+            for _ in range(100):
+                if qr.qrcode_data:
+                    break
+                time.sleep(0.1)
+
+            if qr.qrcode_data:
+                image = "data:image/png;base64," + base64.b64encode(qr.qrcode_data).decode()
+                break
+            last_err = state.get("message") or "获取二维码超时"
+            try:
+                qr.cancel()
+            except Exception:
+                pass
+            time.sleep(0.5)
+
         with self.qr_lock:
-            self.qr_sess[sess["id"]] = sess
-            for sid in [x for x, v in self.qr_sess.items() if time.time() - v["created"] > 600]:
-                self.qr_sess.pop(sid, None)
-        return {"id": sess["id"], "status": sess["status"], "image": sess["image"],
-                "qrcode_url": sess["qrcode_url"]}, 200
+            self.qr_sess[sid] = state
+            stale = [x for x, v in self.qr_sess.items() if time.time() - v["created"] > 600]
+            for old in stale:
+                gone = self.qr_sess.pop(old, None)
+                if gone and gone.get("qr"):
+                    try:
+                        gone["qr"].cancel()
+                    except Exception:
+                        pass
+
+        if not image:
+            return {"error": {"code": "qr_timeout", "type": "api_error",
+                              "message": "获取二维码失败：%s" % last_err}}, 502
+        return {"id": sid, "status": "waiting", "image": image, "qrcode_url": ""}, 200
 
     def qr_poll(self, qid):
+        """查状态：轮询与出 Cookie 都由 QRLogin 的后台线程负责，这里只读内存状态。"""
         with self.qr_lock:
             sess = self.qr_sess.get(qid)
-        if not sess:
-            return {"error": {"code": "qr_not_found", "type": "invalid_request_error",
-                              "message": "会话不存在或已过期"}}, 404
-        cfg_qr = self.cfg["qr"]
-        u = urllib.parse.urlsplit(cfg_qr["check_url"])
-        q = dict(urllib.parse.parse_qsl(u.query))
-        for k, v in cfg_qr["query"].items():
-            q[k] = v
-        q["token"] = sess["token"]
-        url = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), u.fragment))
-        headers = {"User-Agent": self.cfg["upstream"]["user_agent"], "Referer": "https://www.doubao.com/"}
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            resp = urllib.request.urlopen(req, timeout=30)
-            raw = resp.read(1 << 20).decode("utf-8", "ignore")
-            cookies = _collect_cookies(resp)
-        except Exception as e:
-            return {"id": qid, "status": sess["status"], "message": "轮询失败: %s" % e}, 200
-
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            payload = {}
-        data = payload.get("data") or {}
-        status = _map_qr_status(data.get("status", ""))
-        if not status:
-            status = sess["status"]
-        if data.get("redirect_url"):
-            sess["message"] = data["redirect_url"]
-
-        if status == "confirmed" and cookies:
-            name = "qr-" + random_hex(4)
-            self._upsert_account_file(name, cookies, "", "", "扫码新增", True)
-            sess["account"] = name
-            self._log("qr_confirmed id=%s account=%s", qid, name)
-
-        with self.qr_lock:
-            sess["status"] = status
-        return {"id": qid, "status": status, "message": sess["message"],
-                "account": sess["account"]}, 200
+            if not sess:
+                return {"error": {"code": "qr_not_found", "type": "invalid_request_error",
+                                  "message": "会话不存在或已过期"}}, 404
+            if sess["status"] in ("expired", "error") and sess.get("qr"):
+                try:
+                    sess["qr"].cancel()
+                except Exception:
+                    pass
+            return {"id": qid, "status": sess["status"],
+                    "message": sess.get("message", ""),
+                    "account": sess.get("account", "")}, 200
 
     # ---------- 控制台账号 CRUD（accounts.json） ----------
     def _upsert_account_file(self, name, cookie, device_id, web_id, note, enabled):
         accounts = self._load_accounts_file()
+        prof = self._fetch_profile(cookie)
         found = False
         for a in accounts:
             if a.get("name") == name:
                 a.update({"cookie": cookie, "device_id": device_id or "", "web_id": web_id or "",
                           "note": note or "", "enabled": enabled})
+                if prof:
+                    a.update(prof)
                 a.setdefault("local_app_id", "582478")
                 found = True
                 break
         if not found:
-            accounts.append({"name": name, "cookie": cookie, "device_id": device_id or "",
-                             "web_id": web_id or "", "note": note or "",
-                             "local_app_id": "582478", "enabled": enabled})
+            entry = {"name": name, "cookie": cookie, "device_id": device_id or "",
+                     "web_id": web_id or "", "note": note or "",
+                     "local_app_id": "582478", "enabled": enabled}
+            entry.update(prof)
+            accounts.append(entry)
         self._save_accounts_file(accounts)
         return self._resync_accounts()
 

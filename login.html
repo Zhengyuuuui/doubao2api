@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录豆包账号 · doubao2api</title>
+<style>
+:root{
+  color-scheme: light;
+  --bg:#f3f5f9;
+  --card:#ffffff;
+  --text:#0f141b;
+  --text-2:#535d6c;
+  --text-3:#8a94a3;
+  --line:#e1e6ee;
+  --field:#ffffff;
+  --brand:#2f62f0;
+  --brand-ink:#ffffff;
+  --ok:#0d8452;
+  --ok-bg:#e4f6ec;
+  --bad:#c03724;
+  --bad-bg:#fcebe8;
+  --shadow:0 1px 2px rgba(15,20,27,.05), 0 18px 40px -28px rgba(15,20,27,.45);
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    color-scheme: dark;
+    --bg:#0a0d12;
+    --card:#131922;
+    --text:#e8edf5;
+    --text-2:#a3aebe;
+    --text-3:#78849a;
+    --line:#222b38;
+    --field:#0e141c;
+    --brand:#7da3ff;
+    --brand-ink:#08111f;
+    --ok:#4ed39a;
+    --ok-bg:#112a22;
+    --bad:#ff9080;
+    --bad-bg:#2d1512;
+    --shadow:0 1px 2px rgba(0,0,0,.6), 0 20px 44px -30px rgba(0,0,0,.95);
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+body{
+  margin:0;min-height:100vh;
+  display:flex;align-items:center;justify-content:center;
+  padding:28px 16px;
+  background:var(--bg);color:var(--text);
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.sheet{
+  width:100%;max-width:420px;
+  background:var(--card);border:1px solid var(--line);border-radius:18px;
+  box-shadow:var(--shadow);overflow:hidden;
+}
+.head{padding:22px 24px 16px;border-bottom:1px solid var(--line)}
+.head h1{margin:0;font-size:17px;letter-spacing:-.2px}
+.head p{margin:4px 0 0;font-size:12px;color:var(--text-3)}
+.body{padding:22px 24px 24px}
+.stage{display:none}
+.stage.on{display:block}
+.qr{display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center}
+.qr img{
+  width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;
+  border:1px solid var(--line);display:none;
+}
+.spinner{
+  position:relative;
+  width:200px;height:200px;border-radius:12px;border:1px solid var(--line);
+  display:grid;place-items:center;color:var(--text-3);font-size:12.5px;background:var(--field);
+  text-align:center;padding:0 18px;
+}
+.spinner::after{
+  content:"";position:absolute;left:50%;top:50%;
+  width:20px;height:20px;margin:-36px 0 0 -10px;
+  border-radius:50%;border:2px solid var(--line);border-top-color:var(--brand);
+  animation:spin .9s linear infinite;
+}
+@keyframes spin{to{transform:rotate(360deg)}}
+.status{font-size:13.5px;color:var(--text-2);min-height:22px}
+.status b{color:var(--text)}
+.hint{font-size:12px;color:var(--text-3);line-height:1.8;margin-top:12px}
+.link{font-family:var(--mono);font-size:11px;color:var(--text-3);word-break:break-all;margin-top:8px}
+button{
+  font:inherit;cursor:pointer;border-radius:9px;padding:9px 14px;
+  border:1px solid var(--line);background:var(--card);color:var(--text);font-weight:550;
+  transition:background-color .15s ease,border-color .15s ease;
+}
+button:hover{background:color-mix(in srgb,var(--text) 5%,var(--card))}
+button:disabled{opacity:.55;cursor:not-allowed}
+.primary{background:var(--brand);border-color:var(--brand);color:var(--brand-ink)}
+.primary:hover{background:color-mix(in srgb,var(--brand) 88%,#000)}
+.ghost{background:transparent;border-color:transparent;color:var(--text-2);padding:7px 10px;font-weight:500}
+.ghost:hover{background:color-mix(in srgb,var(--text) 6%,var(--card))}
+.actions{display:flex;gap:9px;flex-wrap:wrap;justify-content:center;margin-top:16px}
+.done{
+  display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;
+  padding:8px 0;
+}
+.badge{
+  width:44px;height:44px;border-radius:50%;display:grid;place-items:center;
+  background:var(--ok-bg);color:var(--ok);font-size:20px;
+}
+.done h2{margin:0;font-size:15.5px}
+.done .acct{font-family:var(--mono);font-size:12.5px;color:var(--text-2);
+  background:color-mix(in srgb,var(--text) 6%,var(--card));padding:6px 10px;border-radius:8px}
+.err{
+  font-size:13px;color:var(--bad);background:var(--bad-bg);
+  border:1px solid color-mix(in srgb,var(--bad) 30%,var(--line));
+  border-radius:10px;padding:10px 12px;line-height:1.7;word-break:break-word;
+  white-space:pre-wrap;
+}
+.alt{margin-top:20px;padding-top:16px;border-top:1px dashed var(--line);font-size:12px;color:var(--text-3)}
+.alt button{margin-top:9px;width:100%}
+.foot{padding:12px 24px 18px;font-size:11px;color:var(--text-3);line-height:1.7}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="head">
+    <h1>登录豆包账号</h1>
+    <p>扫码确认后，Cookie 会自动写入号池，无需手工复制</p>
+  </div>
+
+  <div class="body">
+
+    <!-- 扫码中 -->
+    <div class="stage on" id="stageQr">
+      <div class="qr">
+        <div class="spinner" id="qrLoading">正在生成二维码…</div>
+        <img id="qrImg" alt="登录二维码">
+        <div class="status" id="qrStatus">准备中…</div>
+        <div class="link" id="qrLink"></div>
+        <div class="actions">
+          <button class="ghost" id="btnRetry">重新生成</button>
+        </div>
+      </div>
+      <p class="hint">用豆包 App 扫描上面的二维码，并在手机上点确认。确认后本页会自动显示结果。<br>
+        二维码有效期很短，生成后请立即扫描；提示过期就点「重新生成」。</p>
+    </div>
+
+    <!-- 成功 -->
+    <div class="stage" id="stageDone">
+      <div class="done">
+        <div class="badge">✓</div>
+        <h2>登录成功，账号已入池</h2>
+        <div class="acct" id="doneAcct">—</div>
+        <div class="actions">
+          <button class="primary" id="btnSyncBrowser">同步到网页反代</button>
+          <button id="btnAgain">再登一个</button>
+        </div>
+        <div class="link" id="syncMsg"></div>
+      </div>
+    </div>
+
+    <!-- 失败 -->
+    <div class="stage" id="stageErr">
+      <div class="err" id="errMsg">登录失败</div>
+      <div class="actions"><button id="btnErrRetry">重试</button></div>
+    </div>
+
+    <div class="alt">
+      网页反代浏览器已经登录了？可以直接把它的 Cookie 导入号池：
+      <button id="btnImport">导入浏览器当前登录态</button>
+      <div class="link" id="importMsg"></div>
+    </div>
+  </div>
+
+  <div class="foot">
+    本页等同于账号登录入口，拿到 Cookie 即等同于拿到账号控制权，请勿公开分享或在公网暴露。
+  </div>
+</div>
+
+<script>
+'use strict';
+(function () {
+  const q = (s) => document.querySelector(s);
+  const KEY = new URLSearchParams(location.search).get('key') || '';
+
+  function headers(extra) {
+    const h = Object.assign({ Accept: 'application/json' }, extra || {});
+    if (KEY) h.Authorization = 'Bearer ' + KEY;
+    return h;
+  }
+
+  async function call(path, opts) {
+    const r = await fetch(path, Object.assign({ headers: headers() }, opts || {}));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || (d.error && d.error.message) || ('HTTP ' + r.status));
+    return d;
+  }
+
+  function show(id) {
+    ['stageQr', 'stageDone', 'stageErr'].forEach((s) => q('#' + s).classList.toggle('on', s === id));
+  }
+
+  function fail(msg) {
+    q('#errMsg').textContent = msg;
+    show('stageErr');
+  }
+
+  let qrId = null, timer = null, qrBirth = 0, renewing = false, noteUntil = 0;
+  // 实测：未扫码的二维码约 60 秒后上游就判过期，确认动作慢一点就白扫
+  // 上游二维码给约 2 分钟，留 10 秒余量在过期前换新
+  const QR_TTL = 120;
+  const QR_RENEW_AT = 110;
+
+  function stopPolling() {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    qrId = null;
+  }
+
+  const LABEL = {
+    waiting: '等待扫码…',
+    scanned: '已扫码，请在手机上确认',
+    confirmed: '登录成功',
+    expired: '二维码已过期',
+    canceled: '已取消',
+    error: '上游拒绝了这次确认'
+  };
+
+  async function poll() {
+    if (!qrId) return;
+    let d;
+    try {
+      d = await call('/api/qr/' + encodeURIComponent(qrId));
+    } catch (e) {
+      q('#qrStatus').textContent = '状态查询失败：' + e.message;
+      timer = setTimeout(poll, 3000);
+      return;
+    }
+
+    const status = d.status || '';
+    const age = (Date.now() - qrBirth) / 1000;
+
+    // 只换「还没被扫」的二维码；手机一旦扫过就保留当前 token 等确认
+    if (status === 'waiting' && age >= QR_RENEW_AT && !renewing) {
+      renewing = true;
+      await startQr(true);
+      renewing = false;
+      return;
+    }
+
+    const left = Math.max(0, Math.ceil(QR_TTL - age));
+    const tail = status === 'waiting' ? ' · ' + left + 's 后自动换新' : '';
+    if (Date.now() > noteUntil) {
+      q('#qrStatus').textContent = (LABEL[status] || status || '处理中…') + tail;
+    }
+
+    if (d.status === 'confirmed') {
+      stopPolling();
+      const name = d.account || '';
+      if (!name) {
+        fail('手机端已确认，但服务端没拿到登录 Cookie（上游未返回 Set-Cookie）。请点重试再扫一次。');
+        return;
+      }
+      q('#doneAcct').textContent = '账号：' + name;
+      q('#syncMsg').textContent = '';
+      q('#btnSyncBrowser').dataset.account = name;
+      show('stageDone');
+      return;
+    }
+    if (d.status === 'error') {
+      stopPolling();
+      const extra = d.desc_url ? '\n验证链接：' + d.desc_url : '';
+      fail('上游拒绝了这次确认：' + (d.message || '未知原因') + extra + '\n请重新生成二维码再扫一次。');
+      return;
+    }
+    if (d.status === 'expired' || d.status === 'canceled' || d.error) {
+      stopPolling();
+      fail(d.status === 'expired' ? '二维码已过期，请重新生成。' : '登录未完成：' + (d.status || '未知状态'));
+      return;
+    }
+    timer = setTimeout(poll, 2000);
+  }
+
+  async function startQr(quiet) {
+    stopPolling();
+    show('stageQr');
+    if (!quiet) {
+      q('#qrLink').textContent = '';
+      q('#qrStatus').textContent = '正在生成二维码…';
+      q('#qrLoading').style.display = 'grid';
+      q('#qrImg').style.display = 'none';
+    }
+
+    try {
+      const d = await call('/api/qr', { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: '{}' });
+      qrId = d.id;
+      qrBirth = Date.now();
+      const img = q('#qrImg');
+      const raw = d.image || '';
+      // 上游可能把二维码 token 塞在 image 字段里，只认同真正的图片数据
+      const isImageData = raw.startsWith('data:image') || raw.startsWith('iVBOR') || raw.startsWith('/9j/');
+
+      if (isImageData) {
+        img.src = raw.startsWith('data:') ? raw : 'data:image/png;base64,' + raw;
+        img.style.display = 'block';
+        q('#qrLoading').style.display = 'none';
+      } else {
+        img.style.display = 'none';
+        q('#qrLoading').style.display = 'grid';
+        q('#qrLoading').textContent = '未拿到图片，请用下方的链接';
+      }
+      if (d.qrcode_url) q('#qrLink').textContent = '备用链接：' + d.qrcode_url;
+
+      if (quiet) {
+        q('#qrStatus').textContent = '二维码已自动换新，请重新扫描';
+        noteUntil = Date.now() + 4000;
+      } else {
+        q('#qrStatus').textContent = '等待扫码…';
+      }
+      timer = setTimeout(poll, 1500);
+    } catch (e) {
+      fail('生成二维码失败：' + e.message);
+    }
+  }
+
+  q('#btnRetry').addEventListener('click', () => startQr(false));
+  q('#btnErrRetry').addEventListener('click', () => startQr(false));
+  q('#btnAgain').addEventListener('click', () => startQr(false));
+
+  q('#btnSyncBrowser').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const account = btn.dataset.account;
+    const msg = q('#syncMsg');
+    if (!account || account === '—') { msg.textContent = '没有可同步的账号'; return; }
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '同步中…';
+    try {
+      const d = await call('/api/accounts/' + encodeURIComponent(account) + '/sync-browser', { method: 'POST' });
+      msg.textContent = d.logged_in ? '已同步：网页反代浏览器现在登录的是该账号' : '已注入 Cookie，但浏览器仍未识别到登录，可在控制台点「重新检测登录」';
+    } catch (e) {
+      msg.textContent = '同步失败：' + e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = old;
+  });
+
+  q('#btnImport').addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const msg = q('#importMsg');
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '读取中…';
+    try {
+      const d = await call('/api/accounts/from-browser', {
+        method: 'POST',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: '{}'
+      });
+      const name = (d.account && d.account.name) || '—';
+      msg.textContent = '已导入账号「' + name + '」';
+      q('#doneAcct').textContent = '账号：' + name;
+      q('#btnSyncBrowser').dataset.account = name;
+      show('stageDone');
+      q('#doneAcct').scrollIntoView({ block: 'center' });
+    } catch (e) {
+      msg.textContent = '导入失败：' + e.message;
+    }
+    btn.disabled = false;
+    btn.textContent = old;
+  });
+
+  startQr();
+})();
+</script>
+</body>
+</html>

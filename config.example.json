@@ -17,20 +17,21 @@
       "client_platform": "pc_client",
       "device_platform": "web",
       "doubao_device_platform": "desktop",
-      "doubao_pc_version": "2.30.1",
-      "pc_version": "2.30.1",
+      "doubao_pc_version": "2.32.6",
+      "pc_version": "2.32.6",
       "pkg_type": "release_version",
       "language": "zh",
       "region": "CN",
       "sys_region": "CN",
       "runtime": "web",
-      "runtime_version": "3.37.4",
+      "runtime_version": "3.42.0",
       "samantha_web": "1",
       "use-olympus-account": "1",
       "version_code": "20800",
       "web_platform": "desktop",
       "chromium_version": "147.0.7727.149"
-    }
+    },
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.32.6"
   },
   "accounts": [],
   "default_model": "deepseek-v4-flash",
@@ -44,7 +45,17 @@
     "kimi-k3.1-pro",
     "kimi-k3.1-pro-fast",
     "glm-5.3",
-    "glm-5.3-flash"
+    "glm-5.3-flash",
+    "doubao-2.2-turbo",
+    "qwen-4-max",
+    "glm-5.4",
+    "qwen-3.8-max",
+    "qwen-3.8-flash",
+    "minimax-m4",
+    "minimax-m4-fast",
+    "mimo-v2.6-pro",
+    "mimo-v2.6-flash",
+    "step-5"
   ],
   "model_aliases": {
     "doubao": "person-deepseek-v4-1-flash-261017",
@@ -58,7 +69,17 @@
     "kimi-k3.1-pro": "person-kimi-k3-1-pro-261111",
     "kimi-k3.1-pro-fast": "person-kimi-k3-1-pro-highspeed-261111",
     "glm-5.3": "person-glm-5-3-261111",
-    "glm-5.3-flash": "person-glm-5-3-flash-261111"
+    "glm-5.3-flash": "person-glm-5-3-flash-261111",
+    "doubao-2.2-turbo": "seed-2-2-preview",
+    "qwen-4-max": "person-qwen4-max",
+    "glm-5.4": "person-glm-5-4",
+    "qwen-3.8-max": "person-qwen3-8-max",
+    "qwen-3.8-flash": "person-qwen3-8-flash",
+    "minimax-m4": "person-minimax-m4",
+    "minimax-m4-fast": "person-minimax-m4-highspeed",
+    "mimo-v2.6-pro": "person-mimo-v2-6-pro",
+    "mimo-v2.6-flash": "person-mimo-v2-6-flash",
+    "step-5": "person-step-5"
   },
   "work_mode": {
     "enabled": true,
@@ -154,6 +175,81 @@
       "ratio": "0.08x",
       "memory_profile": "300k_230",
       "total_window_size": "300000"
+    },
+    "doubao-2.2-turbo": {
+      "display": "豆包 2.2 Turbo",
+      "item_id": "10001",
+      "ratio": "限时 0.05x",
+      "memory_profile": "256k",
+      "total_window_size": "256000"
+    },
+    "qwen-4-max": {
+      "display": "Qwen 4 Max",
+      "item_id": "10001",
+      "ratio": "0.47x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "glm-5.4": {
+      "display": "GLM 5.4",
+      "item_id": "10001",
+      "ratio": "0.80x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "qwen-3.8-max": {
+      "display": "Qwen 3.8 Max",
+      "item_id": "10001",
+      "ratio": "0.74x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "qwen-3.8-flash": {
+      "display": "Qwen 3.8 Flash",
+      "item_id": "10001",
+      "ratio": "0.05x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "minimax-m4": {
+      "display": "MiniMax M4",
+      "item_id": "10001",
+      "ratio": "0.38x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "minimax-m4-fast": {
+      "display": "MiniMax M4 高速",
+      "item_id": "10001",
+      "ratio": "0.76x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "mimo-v2.6-pro": {
+      "display": "MiMo V2.6 Pro",
+      "item_id": "10001",
+      "ratio": "0.07x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "mimo-v2.6-flash": {
+      "display": "MiMo V2.6 Flash",
+      "item_id": "10001",
+      "ratio": "0.03x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "step-5": {
+      "display": "Step 5",
+      "item_id": "10001",
+      "ratio": "0.38x",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
     }
+  },
+  "keepalive": {
+    "enabled": true,
+    "interval": "6h",
+    "warmup": "60s"
   }
 }

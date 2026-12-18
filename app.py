@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from laoin.unified_server import create_app
+from laoin.chrome_launcher import DEFAULT_CDP_URL
 from config import load_config, model_list
 from server import Server
 from util import logf, mask_key, random_hex
@@ -55,6 +56,29 @@ def build_app():
         detail = "尚未创建任何密钥，请在控制台「密钥」页生成" if empty else "invalid api key"
         raise HTTPException(status_code=401, detail=detail)
 
+    # ---------- 浏览器态 / Cookie 辅助 ----------
+    def _browser_client(request: Request):
+        """取 laoin 在 app.state 上暴露的 BrowserClient（未启动时为 None）。"""
+        return getattr(request.app.state, "browser", None)
+
+    def _parse_cookie_str(text):
+        out = {}
+        for part in (text or "").split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+        return out
+
+    def _account_cookie(name):
+        for a in srv._load_accounts_file():
+            if a.get("name") == name:
+                return a.get("cookie", "")
+        return ""
+
     def _admin_auth(request: Request) -> None:
         if _is_loopback(request):
             return
@@ -67,7 +91,8 @@ def build_app():
     # ---------- 控制台 / 健康 ----------
     @app.get("/")
     def index():
-        return HTMLResponse(srv.console_html)
+        # 每次请求重新读盘：改 console.html 后刷新页面即生效，无需重启进程
+        return HTMLResponse(srv._load_console_html())
 
     @app.get("/healthz")
     def healthz():
@@ -177,6 +202,7 @@ def build_app():
         accounts = srv._load_accounts_file()
         items = [{"name": a.get("name", ""), "device_id": a.get("device_id", ""),
                   "web_id": a.get("web_id", ""), "note": a.get("note", ""),
+                  "mobile": a.get("mobile", ""), "nickname": a.get("nickname", ""),
                   "enabled": a.get("enabled", True)} for a in accounts]
         return {"accounts": items}
 
@@ -198,6 +224,8 @@ def build_app():
             "default_model": cfg["default_model"],
             "checkin_enabled": cfg["checkin"].get("enabled", True),
             "work_mode_enabled": cfg["work_mode"].get("enabled", True),
+            "work_mode_bot_id": cfg["work_mode"].get("bot_id", ""),
+            "work_mode_mode_id": cfg["work_mode"].get("mode_id", ""),
             "multimodal": True,
         }
 
@@ -206,6 +234,18 @@ def build_app():
         _admin_auth(request)
         items = [{"id": m} for m in model_list(cfg)]
         return {"models": items, "items": items}
+
+    # ---------- 独立登录页（可作为链接分发） ----------
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page():
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "login.html")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return HTMLResponse(f.read())
+        except OSError:
+            return HTMLResponse(
+                "<!doctype html><meta charset=utf-8><h1>login.html 未找到</h1>",
+                status_code=500)
 
     # ---------- 管理接口（POST）----------
     @app.post("/api/accounts")
@@ -226,6 +266,95 @@ def build_app():
         reload_res, val = srv._toggle_account_file(name)
         return {"ok": True, "enabled": val, "reload": reload_res}
 
+    # ---------- 浏览器内登录（手机号 / 验证码 / 扫码都走弹窗） ----------
+    @app.get("/api/login/browser/status")
+    def api_login_browser_status(request: Request):
+        _admin_auth(request)
+        client = _browser_client(request)
+        if client is None:
+            target = os.environ.get("DOUBAO_CDP_URL", DEFAULT_CDP_URL)
+            return {"running": False, "logged_in": False, "mode": "cdp",
+                    "cdp_url": target}
+        return {"running": True, "logged_in": bool(client.is_ready),
+                "needs_captcha": bool(getattr(client, "needs_captcha", False)),
+                "mode": "cdp" if getattr(client, "cdp_url", "") else "bundled",
+                "cdp_url": getattr(client, "cdp_url", "") or ""}
+
+    @app.post("/api/login/browser/open")
+    async def api_login_browser_open(request: Request):
+        _admin_auth(request)
+        client = _browser_client(request)
+        if client is None:
+            raise HTTPException(status_code=503,
+                                detail="浏览器还没启动：先点「启动浏览器」")
+        try:
+            shown = await client.open_login_dialog()
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="打开登录框失败: %s" % e)
+        return {"ok": True, "dialog": bool(shown), "logged_in": bool(client.is_ready)}
+
+    @app.post("/api/login/browser/recheck")
+    async def api_login_browser_recheck(request: Request):
+        _admin_auth(request)
+        client = _browser_client(request)
+        if client is None:
+            raise HTTPException(status_code=503,
+                                detail="浏览器还没启动：先点「启动浏览器」")
+        try:
+            ok = await client.recheck_login()
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="检测登录态失败: %s" % e)
+        return {"ok": True, "logged_in": bool(ok)}
+
+    @app.post("/api/accounts/from-browser")
+    async def api_account_from_browser(request: Request):
+        """把网页反代浏览器当前的登录 Cookie 直接写入号池，免手工复制。"""
+        _admin_auth(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        client = _browser_client(request)
+        if client is None:
+            raise HTTPException(status_code=503, detail="网页反代未开启：先「多模态」里开启浏览器")
+        if not client.is_ready:
+            raise HTTPException(status_code=400,
+                                detail="浏览器未登录：先在窗口里完成登录（手机号/扫码），再点「检测并抓取」")
+        try:
+            cookies = await client.get_cookies_dict()
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="读取浏览器 Cookie 失败: %s" % e)
+        if not (cookies or {}).get("sessionid"):
+            raise HTTPException(status_code=400,
+                                detail="浏览器里还没有真正的登录态（缺 sessionid）：先在窗口里完成登录")
+        cookie = "; ".join("%s=%s" % (k, v) for k, v in (cookies or {}).items())
+        if not cookie:
+            raise HTTPException(status_code=400, detail="没有读到 doubao 域 Cookie")
+        name = (body.get("name") or "").strip() or "browser-main"
+        reload_res = srv._upsert_account_file(name, cookie, "", "", "导入自网页反代登录", True)
+        logf("从浏览器导入账号 %s（%d 个 cookie）", name, len(cookies))
+        return {"ok": True, "account": {"name": name, "cookie_len": len(cookie)},
+                "reload": reload_res}
+
+    @app.post("/api/accounts/{name}/sync-browser")
+    async def api_account_sync_browser(name: str, request: Request):
+        """把号池里某个账号的 Cookie 注入网页反代浏览器（一次扫码两边都登录）。"""
+        _admin_auth(request)
+        client = _browser_client(request)
+        if client is None:
+            raise HTTPException(status_code=503, detail="网页反代未开启：先「多模态」里开启浏览器")
+        cookie = _account_cookie(name)
+        if not cookie:
+            raise HTTPException(status_code=404, detail="号池里没有账号 %s" % name)
+        cookies = _parse_cookie_str(cookie)
+        if not cookies:
+            raise HTTPException(status_code=400, detail="账号 %s 的 Cookie 为空" % name)
+        try:
+            ok = await client.inject_cookies_and_reload(cookies)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="注入 Cookie 失败: %s" % e)
+        return {"ok": True, "logged_in": bool(ok), "cookies": len(cookies)}
+
     @app.post("/api/keys")
     async def api_create_key(request: Request):
         _admin_auth(request)
@@ -243,6 +372,30 @@ def build_app():
         _admin_auth(request)
         res = srv._run_checkin_all(name)
         return {"results": res, "total": len(res)}
+
+    # ---------- Cookie 保活 ----------
+    @app.get("/api/keepalive")
+    def api_keepalive(request: Request):
+        _admin_auth(request)
+        ka = cfg.get("keepalive", {})
+        with srv.keepalive_lock:
+            last = dict(srv.last_keepalive)
+        return {"enabled": ka.get("enabled", True),
+                "interval": ka.get("interval", "6h"),
+                "interval_seconds": int(cfg.get("_keepalive_sec", 21600)),
+                "warmup_seconds": int(cfg.get("_keepalive_warmup", 60)),
+                "url": srv.KEEPALIVE_URL,
+                "last": last,
+                "server_time": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+    @app.post("/api/keepalive")
+    def api_run_keepalive(request: Request):
+        _admin_auth(request)
+        res = srv._keepalive_all()
+        if res is None:
+            return {"busy": True, "results": [], "total": 0, "ok": 0}
+        return {"results": res, "total": len(res),
+                "ok": len([x for x in res if x.get("ok")])}
 
     @app.post("/api/models/test")
     async def api_model_test(request: Request):
@@ -275,6 +428,8 @@ def build_app():
                "messages": [{"role": "user", "content": b.get("message") or "你好"}]}
         if b.get("reasoning_effort"):
             req["reasoning_effort"] = b["reasoning_effort"]
+        if b.get("work_mode") is not None and b.get("work_mode") != "":
+            req["work_mode"] = b["work_mode"]
         raw = json.dumps(req, ensure_ascii=False).encode("utf-8")
         return StreamingResponse(srv.chat_stream_gen(req, raw, ""),
                                  media_type="text/event-stream")
