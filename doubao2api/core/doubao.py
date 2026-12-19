@@ -5,7 +5,7 @@ import json
 import queue
 import time
 
-from util import atoi_safe, home_dir, new_uuid, random_digits
+from ..util import atoi_safe, home_dir, new_uuid, random_digits
 
 DEFAULT_MAX_HISTORY_RUNES = 24000
 TOOL_CALL_OPEN_TAG = "<doubao_tool_call>"
@@ -13,7 +13,7 @@ TOOL_CALL_CLOSE_TAG = "</doubao_tool_call>"
 
 
 def build_tool_prompt(tools, tool_choice):
-    from compat import build_tool_prompt as _btp
+    from ..gateway.compat import build_tool_prompt as _btp
     return _btp(tools, tool_choice)
 
 

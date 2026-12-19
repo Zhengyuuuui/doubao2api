@@ -14,14 +14,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from config import model_list, resolve_model
-from compat import (SYSTEM_FINGERPRINT, ToolStreamFilter, estimate_tokens, extract_tool_calls,
+from ..config import model_list, resolve_model
+from ..gateway.compat import (SYSTEM_FINGERPRINT, ToolStreamFilter, estimate_tokens, extract_tool_calls,
                     filter_tool_calls_by_budget, max_runes_for_tokens, prepare_chat_meta,
                     take_runes, tool_calls_payload_text)
-from doubao import AccumSink, QueueSink, build_body, conversation_key, msg_text, pump
-import vision
-from pool import Pool
-from util import (atoi_safe, format_reward, local_midnight_epoch, logf, mask_key,
+from .doubao import AccumSink, QueueSink, build_body, conversation_key, msg_text, pump
+from . import vision
+from .pool import Pool
+from ..util import (atoi_safe, format_reward, local_midnight_epoch, logf, mask_key,
                   new_uuid, num_of, parse_retry_after, random_hex, run_sign,
                   short_hash, truncate)
 
@@ -138,7 +138,8 @@ class Server:
 
     # ---------- 路径 ----------
     def _base_dir(self):
-        return os.path.dirname(os.path.abspath(__file__))
+        from ..paths import ROOT
+        return ROOT
 
     def accounts_path(self):
         return os.environ.get("DOUBAO2API_ACCOUNTS", os.path.join(self._base_dir(), "accounts.json"))
@@ -150,7 +151,8 @@ class Server:
         return os.environ.get("DOUBAO2API_USAGE", os.path.join(self._base_dir(), "usage.jsonl"))
 
     def _load_console_html(self):
-        path = os.environ.get("DOUBAO2API_CONSOLE", os.path.join(self._base_dir(), "console.html"))
+        from ..paths import WEB_DIR
+        path = os.environ.get("DOUBAO2API_CONSOLE", os.path.join(WEB_DIR, "console.html"))
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return f.read()
@@ -1264,7 +1266,7 @@ class Server:
 
     # ---------- 扫码 ----------
     def qr_start(self):
-        """生成扫码登录，复用 laoin 的完整流程。
+        """生成扫码登录，复用浏览器反代（doubao2api.browser）的完整流程。
 
         裸调 get_qrcode 拿到的码属于匿名会话（没有 ttwid / csrf_token），
         手机确认时上游会直接返回 2035「非法请求」，因此这里走
@@ -1275,7 +1277,7 @@ class Server:
             return {"error": {"code": "qr_disabled", "type": "not_implemented",
                               "message": "扫码登录未启用"}}, 501
 
-        from laoin.qr_login import QRLogin, QRStatus
+        from ..browser.qr_login import QRLogin, QRStatus
 
         sid = random_hex(8)
         state = {"id": sid, "qr": None, "status": "waiting", "message": "",

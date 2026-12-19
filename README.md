@@ -17,7 +17,7 @@ cp config.example.json config.json      # 按需修改
 python3 main.py -config config.json     # 监听 127.0.0.1:8800
 ```
 
-打开 <http://127.0.0.1:8800/> 进入控制台：先在「密钥」页生成一个 `sk-...` 密钥，再到「账号」页把豆包账号入池。
+打开 <http://127.0.0.1:8800/> 进入控制台：先在「密钥与网关」页生成一个 `sk-...` 密钥，再到「账号」页把豆包账号入池。
 
 ### 调用示例
 
@@ -43,6 +43,38 @@ resp = client.chat.completions.create(
     extra_body={"work_mode": False},   # 不传则用配置默认值
 )
 ```
+
+## 目录结构
+
+```text
+doubao2api-py/
+├── main.py                  # 启动入口：python3 main.py -config config.json
+├── config.json              # 运行配置（不入库，模板见 config.example.json）
+├── accounts.json / keys.json / usage.jsonl / keepalive_state.json   # 运行时数据（不入库）
+├── web/
+│   ├── console.html         # 管理控制台（单文件，实时读盘）
+│   └── login.html           # 扫码 / 手机号登录页
+├── doubao2api/
+│   ├── config.py            # 配置加载与默认值
+│   ├── util.py              # 通用工具函数
+│   ├── paths.py             # 项目根目录 / web 目录常量
+│   ├── core/
+│   │   ├── doubao.py        # 豆包 /chat/completion 请求体构造 + SSE 解析
+│   │   ├── pool.py          # 多账号号池调度（粘性、冷却、预算）
+│   │   ├── vision.py        # 图片提取 / 校验 / 上传 ImageX 识图
+│   │   └── server.py        # 调度、密钥 / 签到 / 保活 / 额度、管理数据
+│   ├── gateway/
+│   │   ├── app.py           # FastAPI 装配与全部 HTTP 路由
+│   │   ├── compat.py        # 模型后缀 / 思考强度、工具调用桥、Anthropic、Responses、MCP
+│   │   └── local_cli.py     # 豆包 CLI 本地执行端点（/v1/local/*）
+│   └── browser/             # 豆包浏览器网页反代（Playwright / Chrome CDP 9366）
+│       ├── unified_server.py / browser_client.py / chrome_launcher.py
+│       ├── client.py / qr_login.py / captcha_*.py / tool_calling.py ...
+│       └── static/          # 浏览器后端自带的 admin 静态页
+└── requirements.txt
+```
+
+本项目只专注豆包：已移除浏览器链路里原本附带的通义千问（Qianwen / QwenClient）代码与模型名，`/v1/browser/models` 只返回豆包网页对话档位与豆包生成类占位模型。
 
 ## 两种模式，同一个账号
 
@@ -291,7 +323,7 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/v1/pool/models`（标准 `/v1/models` 同） | 模型列表（含 `context_length`，即控制台「模型」页里的模型；`/v1/models/{id}` 单个查询） |
-| GET | `/v1/browser/models` | laoin 浏览器链路的模型清单（`doubao*` / `qianwen*` / `doubao-image/music/video`） |
+| GET | `/v1/browser/models` | 浏览器链路的模型清单（`doubao*` 网页对话档位 / `doubao-image/music/video` 生成占位） |
 | POST | `/v1/pool/chat/completions`（标准 `/v1/chat/completions` 对号池模型同） | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
 | POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
 | POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
@@ -299,11 +331,11 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 | GET | `/v1/local/status` / `/v1/local/models` | 本地 CLI 状态 / 模型列表 |
 | POST | `/v1/local/chat/completions` | 把本机 doubao CLI 包装成 OpenAI 对话（本地工作区执行任务） |
 
-多模态网页反代（laoin，见控制台「多模态」页）：
+浏览器多模态反代（见控制台「多模态」页）：
 
 | 路径 | 说明 |
 |---|---|
-| `/v1/chat/completions` | 请求模型属于号池（`config.json` 的 `models`）时转号池；其余模型（qianwen / doubao-think 等）走浏览器链路 |
+| `/v1/chat/completions` | 请求模型属于号池（`config.json` 的 `models`）时转号池；其余浏览器网页模型（`doubao` / `doubao-think` 等）走浏览器链路 |
 | `/v1/images/generations` `/v1/images/upload` | 图片生成与上传 |
 | `/v1/video/generations` `/v1/audio/generations` | 视频 / 音乐 |
 | `/v1/files` `/v1/files/download` `/v1/chat/completions/with-file` | 文件上传与带文件对话 |
@@ -316,7 +348,7 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 - **概览**：今日请求 / 消耗 / 延迟、额度、号池状态、两种模式说明与当前默认模式
 - **账号**：手机号登录、Cookie 导入（脚本 / cURL / 本机命令）、已配置账号（含脱敏手机号）
 - **号池**：调度状态、每日签到、Cookie 保活
-- **密钥与网关**：生成 / 启停 / 删除密钥，按模式（号池 · Work / 豆包网页 Chat（laoin）/ 本地 CLI）切换展示当前 origin 下的请求端点与复制按钮
+- **密钥与网关**：生成 / 启停 / 删除密钥，按模式（号池 · Work / 豆包网页 Chat（浏览器）/ 本地 CLI）切换展示当前 origin 下的请求端点与复制按钮
 - **模型**：模型映射与逐个连通性测试
 - **测试台**：流式对话，可切模型、思考强度、模式（跟随配置 / 工作模式 / 网页对话）
 - **多模态**：图片 / 视频 / 音乐 / 文件、浏览器开关

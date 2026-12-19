@@ -719,7 +719,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
         <div class="card-b">
           <div class="row" id="epModes" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
             <button class="btn btn-sm btn-primary" data-ep-mode="pool">号池 · Work（推荐）</button>
-            <button class="btn btn-sm" data-ep-mode="browser">豆包网页 Chat（laoin）</button>
+            <button class="btn btn-sm" data-ep-mode="browser">豆包网页 Chat（浏览器）</button>
             <button class="btn btn-sm" data-ep-mode="local">本地 CLI</button>
           </div>
           <div class="tablewrap">
@@ -730,7 +730,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
           </div>
           <div class="hint" id="epNote" style="margin-top:10px"></div>
           <div class="hint" style="margin-top:8px">
-            按当前访问地址 <code id="epOriginText">—</code> 实时生成（不是写死的示例）。客户端里的 Base URL 填上表对应值即可，OpenAI SDK 会自动拼上 <code>/chat/completions</code>。切换只改变本页展示的地址预设；实际走哪条链路由请求的模型决定（号池模型 → 号池，<code>qianwen</code>/<code>doubao</code> 网页模型 → laoin 浏览器链路，<code>/v1/local/*</code> → 本地 CLI）。
+            按当前访问地址 <code id="epOriginText">—</code> 实时生成（不是写死的示例）。客户端里的 Base URL 填上表对应值即可，OpenAI SDK 会自动拼上 <code>/chat/completions</code>。切换只改变本页展示的地址预设；实际走哪条链路由请求的模型决定（号池模型 → 号池，<code>doubao*</code> 网页模型 → 浏览器链路，<code>/v1/local/*</code> → 本地 CLI）。
           </div>
         </div>
       </div>
@@ -863,7 +863,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       <div class="pane-head">
         <div>
           <h1>多模态</h1>
-          <p>laoin 浏览器后端：图片 / 视频 / 音乐 / 文件</p>
+          <p>浏览器反代后端：图片 / 视频 / 音乐 / 文件</p>
         </div>
         <div class="grow"></div>
         <button class="btn" id="btnMediaState">刷新状态</button>
@@ -1692,10 +1692,10 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       ],
     },
     browser: {
-      note: '豆包网页 Chat / 多模态（laoin 浏览器链路，后端用本机 Chrome 9366）：模型为 doubao / doubao-pro / doubao-think / doubao-expert + 16 个通义千问（qianwen* / Qwen*）+ doubao-image / doubao-music / doubao-video 占位，模型清单见 /v1/browser/models。',
+      note: '豆包网页 Chat / 多模态（浏览器链路，后端用本机 Chrome 9366）：模型为 doubao / doubao-pro / doubao-think / doubao-expert 网页对话档位 + doubao-image / doubao-music / doubao-video 生成占位，模型清单见 /v1/browser/models。',
       rows: [
         ['豆包网页对话', '/v1', '/v1/chat/completions', 'Authorization: Bearer <密钥>'],
-        ['laoin 模型列表', '/v1', '/v1/browser/models', 'Authorization: Bearer <密钥>'],
+        ['浏览器链路模型列表', '/v1', '/v1/browser/models', 'Authorization: Bearer <密钥>'],
         ['图片生成', '/v1', '/v1/images/generations', 'Authorization: Bearer <密钥>'],
         ['图片上传', '/v1', '/v1/images/upload', 'Authorization: Bearer <密钥>'],
         ['视频生成', '/v1', '/v1/video/generations', 'Authorization: Bearer <密钥>'],

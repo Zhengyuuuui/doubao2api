@@ -2,7 +2,7 @@
 Tool Calling support for doubao2api.
 
 Converts OpenAI-format tools into prompt injection,
-parses tool_call tags from model output (official Qianwen format),
+parses tool_call tags from model output (official XML format),
 and converts back to OpenAI-format response.
 
 Official format:
@@ -135,7 +135,7 @@ def build_tool_system_prompt(tools: list[dict[str, Any]]) -> str:
     return TOOL_SYSTEM_PROMPT.format(tool_definitions=tool_defs)
 
 
-# ── Parser for <tool_call> blocks (official Qianwen format) ──
+# ── Parser for <tool_call> blocks (official XML format) ──
 
 # Matches individual <tool_call>...</tool_call> blocks
 _TOOL_CALL_RE = re.compile(
@@ -484,7 +484,7 @@ class StreamingToolRouter:
 
 # ── Message conversion for multi-turn tool use ──
 
-# Qianwen web model token limit is ~32K tokens.
+# Web model context window is limited (~32K tokens safety margin).
 # We use a character-based heuristic: typical code = ~3 chars/token.
 # Safe budget: 30K tokens × 3 chars = 90K chars.
 # But we must account for JSON escaping in the POST body (~1.3x for code with newlines).
@@ -909,134 +909,6 @@ def filter_history_by_topic(
     return messages
 
 
-# ── Tool Name Obfuscation ──
-# Qwen's web platform may reject certain tool names that conflict with
-# built-in functions (e.g., "Read", "Write", "Search").
-# We obfuscate outgoing names and de-obfuscate incoming names.
-
-# Explicit aliases for commonly conflicting names
-_TOOL_NAME_ALIASES = {
-    "Read": "fs_read_file",
-    "Write": "fs_write_file",
-    "Edit": "fs_edit_file",
-    "Bash": "exec_command",
-    "Shell": "exec_shell",
-    "Grep": "text_search",
-    "Glob": "file_find",
-    "WebFetch": "http_fetch",
-    "WebSearch": "web_query",
-}
-
-# Reverse mapping for de-obfuscation
-_TOOL_NAME_REVERSE = {v: k for k, v in _TOOL_NAME_ALIASES.items()}
-
-# Generic prefix for names not in the explicit alias list
-_OBFUSCATION_PREFIX = "u_"
-
-
-class ToolNameObfuscator:
-    """Handles bidirectional tool name obfuscation.
-
-    Usage:
-        obf = ToolNameObfuscator(enabled=True)
-        # Before sending to model:
-        obfuscated_tools = obf.obfuscate_tools(tools)
-        prompt = obf.obfuscate_prompt_text(prompt)
-        # After receiving from model:
-        original_name = obf.deobfuscate_name(model_output_name)
-    """
-
-    def __init__(self, enabled: bool = False):
-        self.enabled = enabled
-        self._custom_map: dict[str, str] = {}      # original -> obfuscated
-        self._custom_reverse: dict[str, str] = {}  # obfuscated -> original
-
-    def obfuscate_name(self, name: str) -> str:
-        """Convert original tool name to obfuscated name."""
-        if not self.enabled:
-            return name
-        # Check explicit aliases first
-        if name in _TOOL_NAME_ALIASES:
-            return _TOOL_NAME_ALIASES[name]
-        # Check custom map
-        if name in self._custom_map:
-            return self._custom_map[name]
-        # Apply generic prefix
-        obf_name = f"{_OBFUSCATION_PREFIX}{name.lower()}"
-        self._custom_map[name] = obf_name
-        self._custom_reverse[obf_name] = name
-        return obf_name
-
-    def deobfuscate_name(self, name: str) -> str:
-        """Convert obfuscated name back to original."""
-        if not self.enabled:
-            return name
-        # Check reverse aliases
-        if name in _TOOL_NAME_REVERSE:
-            return _TOOL_NAME_REVERSE[name]
-        # Check custom reverse map
-        if name in self._custom_reverse:
-            return self._custom_reverse[name]
-        # Strip prefix if present
-        if name.startswith(_OBFUSCATION_PREFIX):
-            return name[len(_OBFUSCATION_PREFIX):]
-        return name
-
-    def obfuscate_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Create a copy of tools with obfuscated names."""
-        if not self.enabled:
-            return tools
-        result = []
-        for tool in tools:
-            if tool.get("type") != "function":
-                result.append(tool)
-                continue
-            func = tool.get("function", {})
-            original_name = func.get("name", "")
-            obf_name = self.obfuscate_name(original_name)
-            new_tool = {
-                "type": "function",
-                "function": {
-                    **func,
-                    "name": obf_name,
-                },
-            }
-            result.append(new_tool)
-        return result
-
-    def obfuscate_prompt_text(self, text: str) -> str:
-        """Replace bare tool names in prompt text with obfuscated versions."""
-        if not self.enabled:
-            return text
-        for original, obfuscated in _TOOL_NAME_ALIASES.items():
-            # Only replace whole-word occurrences to avoid partial matches
-            text = re.sub(rf'\b{re.escape(original)}\b', obfuscated, text)
-        for original, obfuscated in self._custom_map.items():
-            text = re.sub(rf'\b{re.escape(original)}\b', obfuscated, text)
-        return text
-
-    def deobfuscate_tool_calls(
-        self, tool_calls: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """Restore original names in parsed tool_calls."""
-        if not self.enabled:
-            return tool_calls
-        result = []
-        for tc in tool_calls:
-            func = tc.get("function", {})
-            obf_name = func.get("name", "")
-            original_name = self.deobfuscate_name(obf_name)
-            new_tc = {
-                **tc,
-                "function": {
-                    **func,
-                    "name": original_name,
-                },
-            }
-            result.append(new_tc)
-        return result
-
-
 # ── Few-Shot Injection ──
 # Injects synthetic tool-calling examples before real history to teach
 # the model the correct format and encourage use of diverse tools.
@@ -1149,7 +1021,7 @@ def build_fewshot_examples(tools: list[dict[str, Any]]) -> list[str]:
 
 # ── Context Offload ──
 # When individual messages are extremely long, compress them aggressively
-# to free up context budget. Unlike qwen2API which uploads files,
+# to free up context budget. Unlike file-upload offloading,
 # we use in-place summarization (head + tail + byte count).
 
 # Thresholds for context offload
@@ -1163,7 +1035,7 @@ def offload_long_messages(parts: list[str], threshold: int = OFFLOAD_MSG_THRESHO
 
     For very long messages (typically tool results or system prompts),
     keep head + tail and replace the middle with a size marker.
-    This is the equivalent of qwen2API's context_offload but without
+    This is a local context-offload equivalent but without
     requiring file upload infrastructure.
 
     Skips the first part (system prompt) — that's handled by _drop_old_rounds.

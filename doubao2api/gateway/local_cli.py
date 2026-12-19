@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from util import logf, short_hash, truncate
+from ..util import logf, short_hash, truncate
 
 _EFFORT_TO_CLI = {
     "0": "none",
@@ -131,8 +131,8 @@ def build_prompt(req):
 
 
 def _resolve_cli_model(cfg, req):
-    from compat import normalize_effort, parse_model_modifiers
-    from config import resolve_model
+    from .compat import normalize_effort, parse_model_modifiers
+    from ..config import resolve_model
     raw_model = req.get("model") or ""
     mod = parse_model_modifiers(cfg, raw_model)
     base = mod["base_model"]

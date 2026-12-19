@@ -15,7 +15,7 @@ import urllib.request
 import zlib
 import struct
 
-from util import logf, new_uuid, random_hex, short_hash
+from ..util import logf, new_uuid, random_hex, short_hash
 
 MAX_IMAGES_PER_REQUEST = 10
 MAX_IMAGE_BYTES = 15 << 20

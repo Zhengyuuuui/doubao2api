@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""启动入口：doubao2api bridge（号池网关 + laoin 多模态后端），单进程、单端口。"""
+"""启动入口：doubao2api bridge（豆包协议网关 + 浏览器多模态后端），单进程、单端口。"""
 import argparse
 import os
 import sys
@@ -25,7 +25,7 @@ def main():
         os.environ["DOUBAO2API_CONFIG"] = args.config
 
     # 端口解析：优先命令行，其次 config.json 的 listen
-    from config import load_config
+    from doubao2api.config import load_config
     try:
         cfg = load_config(args.config)
         listen = cfg.get("listen", "127.0.0.1:8800")
@@ -39,11 +39,11 @@ def main():
     if args.port:
         port = args.port
 
-    from app import build_app
+    from doubao2api.gateway.app import build_app
     app, srv = build_app()
 
-    from util import logf
-    logf("doubao2api bridge 监听 %s:%d（号池账号 %d，多模态由 laoin 浏览器后端提供）",
+    from doubao2api.util import logf
+    logf("doubao2api bridge 监听 %s:%d（号池账号 %d，浏览器多模态后端按需启用）",
          host, port, len(srv.accs))
 
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -34,11 +34,9 @@ from pydantic import BaseModel
 
 from .browser_client import BrowserClient
 from .chrome_launcher import DEFAULT_CDP_URL, ensure_chrome
-from .qianwen_client import QIANWEN_MODELS, QianwenClient
 from .token_counter import SAFETY_FACTOR, count_messages_tokens, count_tokens
 from .tool_calling import (
     StreamingToolRouter,
-    ToolNameObfuscator,
     build_continuation_prompt,
     coerce_tool_arguments,
     convert_messages_with_tools,
@@ -51,11 +49,6 @@ from .tool_calling import (
 
 log = logging.getLogger("doubao_unified")
 
-# ── Tool Name Obfuscation (enabled via QIANWEN_OBFUSCATE_TOOLS=true) ──
-_tool_obfuscator = ToolNameObfuscator(
-    enabled=os.environ.get("QIANWEN_OBFUSCATE_TOOLS", "false").lower() == "true"
-)
-
 # ── Model definitions ────────────────────────────────────────
 
 CHAT_MODELS: Dict[str, int] = {
@@ -65,15 +58,9 @@ CHAT_MODELS: Dict[str, int] = {
     "doubao-expert": 3,
 }
 
-# Qianwen models (routed to QianwenClient)
-QIANWEN_MODEL_NAMES = set(QIANWEN_MODELS.keys())
-
 ALL_MODELS = [
     {"id": m, "object": "model", "owned_by": "doubao", "created": 0}
     for m in CHAT_MODELS
-] + [
-    {"id": m, "object": "model", "owned_by": "qianwen", "created": 0}
-    for m in QIANWEN_MODELS
 ] + [
     {"id": "doubao-image", "object": "model", "owned_by": "doubao", "created": 0},
     {"id": "doubao-music", "object": "model", "owned_by": "doubao", "created": 0},
@@ -404,7 +391,6 @@ def create_app(
     """Build and return a configured FastAPI application."""
 
     _browser: Dict[str, Any] = {}  # holds BrowserClient instance
-    _qianwen: Dict[str, Any] = {}  # holds QianwenClient instance
     # Recovery state for the watchdog: avoid restart loops on an expired login.
     _recovery: Dict[str, Any] = {"attempts": 0, "last": 0.0}
     _watchdog: Dict[str, Any] = {"task": None}
@@ -528,8 +514,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # 浏览器/启动器日志走 INFO，方便排查 Chrome 9366 连接与登录问题
-        for name in ("laoin.browser_client", "laoin.chrome_launcher",
-                     "laoin.unified_server", "doubao_unified", "doubao2api.browser_client"):
+        for name in ("doubao2api.browser.browser_client", "doubao2api.browser.chrome_launcher",
+                     "doubao2api.browser.unified_server", "doubao_unified"):
             lg = logging.getLogger(name)
             lg.setLevel(logging.INFO)
             if not lg.handlers:
@@ -541,23 +527,6 @@ def create_app(
         if os.environ.get("DOUBAO_AUTO_START_BROWSER", "false").lower() == "true":
             await _start_browser()
 
-        # Start Qianwen client (optional, enabled via env var)
-        qw_client = None
-        if os.environ.get("QIANWEN_ENABLED", "false").lower() == "true":
-            qw_headless = os.environ.get("QIANWEN_HEADLESS", "true").lower() == "true"
-            qw_data_dir = os.environ.get(
-                "QIANWEN_BROWSER_DATA",
-                os.path.join(os.path.expanduser("~"), ".qianwen_browser"),
-            )
-            qw_client = QianwenClient(headless=qw_headless, user_data_dir=qw_data_dir)
-            try:
-                await qw_client.start()
-                _qianwen["client"] = qw_client
-                log.info("Qianwen client ready")
-            except Exception as e:
-                log.warning("Qianwen client failed to start: %s", e)
-                qw_client = None
-
         yield
 
         # Shutdown
@@ -565,9 +534,6 @@ def create_app(
         client = _browser.pop("client", None)
         if client:
             await client.stop()
-        qw = _qianwen.pop("client", None)
-        if qw:
-            await qw.stop()
 
     app = FastAPI(title="Doubao API", version="1.0.0", lifespan=lifespan)
 
@@ -647,17 +613,6 @@ def create_app(
                 status_code=503,
                 detail="Captcha verification required (710022004). Please complete captcha via VNC or re-login.",
             )
-        return client
-
-    def _get_qianwen_client() -> QianwenClient:
-        client = _qianwen.get("client")
-        if client is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Qianwen client not available. Set QIANWEN_ENABLED=true.",
-            )
-        if not client.is_ready:
-            raise HTTPException(status_code=503, detail="Qianwen client not ready")
         return client
 
     # ── Prompt extraction ──
@@ -899,9 +854,6 @@ def create_app(
             result["last_error_code"] = client.last_error_code
         result["expert_degraded"] = _expert_tracker.is_degraded
         result["rate_limit_cooldown_remaining"] = _risk_backoff_remaining()
-        # Qianwen status
-        qw = _qianwen.get("client")
-        result["qianwen_ready"] = qw.is_ready if qw else False
         return result
 
     @app.get("/v1/models")
@@ -915,7 +867,6 @@ def create_app(
         _check_risk_backoff()
 
         # ── Route resolution (validate before consuming rate-limit tokens) ──
-        is_qianwen = body.model in QIANWEN_MODEL_NAMES
         has_tools = bool(body.tools)
         file_refs: list[dict[str, Any]] = []
         prompt = ""
@@ -923,46 +874,41 @@ def create_app(
         model_name = body.model
         valid_tool_names: Optional[set[str]] = None
 
-        if not is_qianwen:
-            if has_tools:
-                # Doubao web models cannot call tools natively: emulate function
-                # calling with a prompt-injected XML protocol, using expert mode
-                # (auto-falling back to think when expert quota is degraded).
-                _, tool_file_refs = _extract_prompt_and_file_refs(body.messages)
-                if tool_file_refs:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="File/image attachments are not supported together with tools",
-                    )
-                requested_deep_think = _TOOL_DEEP_THINK
-                use_deep_think, effective_name = _expert_tracker.get_effective_mode(
-                    requested_deep_think
+        if has_tools:
+            # Doubao web models cannot call tools natively: emulate function
+            # calling with a prompt-injected XML protocol, using expert mode
+            # (auto-falling back to think when expert quota is degraded).
+            _, tool_file_refs = _extract_prompt_and_file_refs(body.messages)
+            if tool_file_refs:
+                raise HTTPException(
+                    status_code=400,
+                    detail="File/image attachments are not supported together with tools",
                 )
-                if use_deep_think != requested_deep_think:
-                    log.info(
-                        "Tool-calling mode degraded from %d to %d (%s)",
-                        requested_deep_think, use_deep_think, effective_name,
-                    )
-                messages_raw = [m.model_dump(exclude_none=True) for m in body.messages]
-                prompt = convert_messages_with_tools(messages_raw, body.tools)
-                valid_tool_names = _extract_tool_names(body.tools) or None
-            else:
-                use_deep_think = CHAT_MODELS.get(body.model)
-                if use_deep_think is None:
-                    all_models = list(CHAT_MODELS.keys()) + list(QIANWEN_MODEL_NAMES)
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Unknown model '{body.model}'. Available: {', '.join(all_models)}",
-                    )
-                prompt, file_refs = _extract_prompt_and_file_refs(body.messages)
-                if not prompt:
-                    raise HTTPException(status_code=400, detail="No text content")
+            requested_deep_think = _TOOL_DEEP_THINK
+            use_deep_think, effective_name = _expert_tracker.get_effective_mode(
+                requested_deep_think
+            )
+            if use_deep_think != requested_deep_think:
+                log.info(
+                    "Tool-calling mode degraded from %d to %d (%s)",
+                    requested_deep_think, use_deep_think, effective_name,
+                )
+            messages_raw = [m.model_dump(exclude_none=True) for m in body.messages]
+            prompt = convert_messages_with_tools(messages_raw, body.tools)
+            valid_tool_names = _extract_tool_names(body.tools) or None
+        else:
+            use_deep_think = CHAT_MODELS.get(body.model)
+            if use_deep_think is None:
+                all_models = list(CHAT_MODELS.keys())
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown model '{body.model}'. Available: {', '.join(all_models)}",
+                )
+            prompt, file_refs = _extract_prompt_and_file_refs(body.messages)
+            if not prompt:
+                raise HTTPException(status_code=400, detail="No text content")
 
-        # Rate-limit both backends consistently (Qianwen used to bypass the bucket).
         await bucket.acquire()
-
-        if is_qianwen:
-            return await _handle_qianwen_chat(body, request)
 
         client = _get_client()
         request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -1098,353 +1044,6 @@ def create_app(
         if message.get("conversation_id"):
             resp_data["conversation_id"] = message["conversation_id"]
         return JSONResponse(resp_data)
-
-    # ------------------------------------------------------------------
-    # Qianwen chat handler
-    # ------------------------------------------------------------------
-
-    async def _handle_qianwen_chat(body: ChatCompletionRequest, request: Request):
-        """Handle chat completions routed to Qianwen."""
-        qw_client = _get_qianwen_client()
-        model_config = QIANWEN_MODELS.get(body.model, {"model": "Qwen", "deep_search": "0"})
-        qw_model = model_config["model"]
-        deep_search = model_config["deep_search"]
-        # Support enable_thinking parameter (like official API)
-        if body.enable_thinking or (body.reasoning_effort and body.reasoning_effort != "none"):
-            deep_search = "1"
-        # NOTE: tools + thinking mode IS supported — tool output appears in think_content
-        # Do NOT force deep_search="0" when tools are present
-        request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-
-        messages_raw = [m.model_dump(exclude_none=True) for m in body.messages]
-
-        # ── Topic isolation: discard irrelevant history on topic change ──
-        messages_raw = filter_history_by_topic(messages_raw)
-
-        # ── Tool calling: inject tool definitions into prompt ──
-        has_tools = bool(body.tools)
-        valid_tool_names: Optional[set[str]] = None
-        if has_tools:
-            # Log input breakdown for debugging
-            num_tools = len(body.tools) if body.tools else 0
-            sys_msg = next((m for m in messages_raw if m.get("role") == "system"), None)
-            sys_len = len(sys_msg.get("content", "")) if sys_msg else 0
-            tool_msgs = [m for m in messages_raw if m.get("role") == "tool"]
-            log.info("Qianwen input: %d msgs, %d tools, sys=%d chars, %d tool_results",
-                     len(messages_raw), num_tools, sys_len, len(tool_msgs))
-
-            # Obfuscate tool names if enabled (avoids Qwen built-in validation)
-            tools_for_prompt = _tool_obfuscator.obfuscate_tools(body.tools)
-            prompt = convert_messages_with_tools(messages_raw, tools_for_prompt)
-            # Whitelist must match the names the model actually sees.
-            valid_tool_names = _extract_tool_names(tools_for_prompt) or None
-            log.info("Qianwen prompt after flatten: %d chars (%dKB)",
-                     len(prompt), len(prompt) // 1024)
-            if len(prompt) > 50000:
-                log.warning("Qianwen prompt OVER LIMIT: %d chars — truncation active", len(prompt))
-            # Wrap as single user message for Qianwen
-            messages_for_qw = [{"role": "user", "content": prompt}]
-        else:
-            messages_for_qw = messages_raw
-
-        if body.stream:
-            return StreamingResponse(
-                _stream_qianwen_chat(
-                    qw_client, messages_for_qw, qw_model, deep_search,
-                    request_id, body.model, has_tools=has_tools,
-                    valid_tool_names=valid_tool_names,
-                ),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-        else:
-            # Non-streaming
-            try:
-                result = await qw_client.chat(messages_for_qw, qw_model, deep_search)
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
-
-            import re as _re
-            _think_prefix_re = _re.compile(r"^\[?\(multimodal_chat_think_\d+\)\]?\s*")
-
-            content = result["content"]
-            think_content = result.get("think_content", "")
-            usage = result.get("usage", {})
-
-            # Strip thinking prefix from content
-            content = _think_prefix_re.sub("", content).strip()
-
-            # Check for tool calls in think_content first, then content
-            if has_tools:
-                source = think_content if think_content else content
-                parsed = parse_tool_calls_xml(source, valid_tool_names=valid_tool_names)
-                if not parsed and content:
-                    parsed = parse_tool_calls_xml(
-                        content, valid_tool_names=valid_tool_names
-                    )
-
-                # Auto-continue if tool call was truncated
-                if not parsed and detect_truncated_tool_call(source or content):
-                    log.info("Detected truncated tool_call, attempting continuation...")
-                    cont_prompt = build_continuation_prompt(source or content)
-                    cont_messages = [{"role": "user", "content": cont_prompt}]
-                    try:
-                        cont_result = await qw_client.chat(cont_messages, qw_model, deep_search)
-                        cont_content = cont_result["content"]
-                        cont_content = _think_prefix_re.sub("", cont_content).strip()
-                        # Deduplicate overlap before combining
-                        combined = deduplicate_continuation(source or content, cont_content)
-                        parsed = parse_tool_calls_xml(
-                            combined, valid_tool_names=valid_tool_names
-                        )
-                        if parsed:
-                            log.info("Continuation successful, got %d tool calls", len(parsed))
-                    except Exception as e:
-                        log.warning("Continuation failed: %s", e)
-
-                if parsed:
-                    # Deobfuscate tool names back to original
-                    parsed = _tool_obfuscator.deobfuscate_tool_calls(parsed)
-                    # Coerce parameter names to match schema
-                    parsed = coerce_tool_arguments(parsed)
-                    tool_message: Dict[str, Any] = {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": parsed,
-                    }
-                    if think_content:
-                        tool_message["reasoning_content"] = think_content
-                    return JSONResponse({
-                        "id": request_id,
-                        "object": "chat.completion",
-                        "created": int(time.time()),
-                        "model": result.get("model", body.model),
-                        "choices": [{
-                            "index": 0,
-                            "message": tool_message,
-                            "finish_reason": "tool_calls",
-                        }],
-                        "usage": {
-                            "prompt_tokens": usage.get("prompt_tokens", 0),
-                            "completion_tokens": usage.get("completion_tokens", 0),
-                            "total_tokens": usage.get("total_tokens", 0),
-                        },
-                    })
-
-            # Build message with optional reasoning_content
-            message: Dict[str, Any] = {"role": "assistant", "content": content}
-            if think_content and deep_search == "1":
-                message["reasoning_content"] = think_content
-
-            return JSONResponse({
-                "id": request_id,
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": result.get("model", body.model),
-                "choices": [{
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": "stop",
-                }],
-                "usage": {
-                    "prompt_tokens": usage.get("prompt_tokens", 0),
-                    "completion_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
-                },
-            })
-
-    async def _stream_qianwen_chat(
-        qw_client: QianwenClient,
-        messages: list,
-        model: str,
-        deep_search: str,
-        request_id: str,
-        model_name: str,
-        *,
-        has_tools: bool = False,
-        valid_tool_names: Optional[set[str]] = None,
-    ):
-        """Generate OpenAI-compatible SSE stream from Qianwen's cumulative format.
-
-        Handles:
-        - Normal content streaming (delta computation from cumulative)
-        - Thinking mode: emits reasoning_content deltas from think_content
-        - Tool calling: detects <tool_call> in content OR think_content
-        """
-        import re as _re
-
-        prev_content = ""
-        prev_think = ""
-        tool_mode = False
-        is_thinking = (deep_search == "1")
-        # Regex to strip [(multimodal_chat_think_N)] prefix
-        _think_prefix_re = _re.compile(r"^\[?\(multimodal_chat_think_\d+\)\]?\s*")
-
-        def _make_chunk(delta: dict, finish_reason=None):
-            return {
-                "id": request_id,
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": model_name,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }],
-            }
-
-        # First chunk: role
-        chunk = _make_chunk({"role": "assistant", "content": ""})
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-
-        full_content = ""
-        full_think = ""
-
-        try:
-            async for event in qw_client.chat_stream(messages, model, deep_search):
-                if event.get("error"):
-                    message = event.get("message", "unknown")
-                    log.error("Qianwen stream error: %s", message)
-                    qw_client.record_failure()
-                    err = {
-                        "error": {
-                            "message": str(message),
-                            "type": "upstream_error",
-                            "code": 502,
-                        }
-                    }
-                    yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
-                    yield "data: [DONE]\n\n"
-                    return
-
-                data = event.get("data", {})
-                msgs = data.get("messages", [])
-                for msg in msgs:
-                    if msg.get("mime_type") != "multi_load/iframe":
-                        continue
-                    current = msg.get("content", "")
-                    if not current:
-                        continue
-
-                    # Extract think_content from meta_data if present
-                    think_content = ""
-                    meta = msg.get("meta_data", {})
-                    multi_load = meta.get("multi_load", [])
-                    if multi_load and isinstance(multi_load, list):
-                        ml_content = multi_load[0].get("content", {})
-                        if isinstance(ml_content, dict):
-                            think_content = ml_content.get("think_content", "")
-
-                    # Strip thinking prefix from main content
-                    clean_content = _think_prefix_re.sub("", current).strip()
-                    full_content = clean_content
-
-                    if tool_mode:
-                        # Buffering for tool call completion
-                        full_think = think_content
-                        continue
-
-                    # Check for tool calls in think_content or main content
-                    if has_tools:
-                        check_text = think_content or clean_content
-                        if is_tool_call_start(check_text.strip()):
-                            tool_mode = True
-                            full_think = think_content
-                            continue
-
-                    # Emit reasoning_content delta (thinking mode)
-                    if is_thinking and think_content:
-                        if len(think_content) > len(prev_think):
-                            think_delta = think_content[len(prev_think):]
-                            prev_think = think_content
-                            full_think = think_content
-                            delta_chunk = _make_chunk({
-                                "reasoning_content": think_delta
-                            })
-                            yield f"data: {json.dumps(delta_chunk, ensure_ascii=False)}\n\n"
-
-                    # Emit content delta
-                    if len(clean_content) > len(prev_content):
-                        delta_text = clean_content[len(prev_content):]
-                        prev_content = clean_content
-                        delta_chunk = _make_chunk({"content": delta_text})
-                        yield f"data: {json.dumps(delta_chunk, ensure_ascii=False)}\n\n"
-
-        except Exception as e:
-            log.error("Qianwen stream error: %s", e)
-            qw_client.record_failure()
-            err = {
-                "error": {
-                    "message": f"Stream error: {e}",
-                    "type": "upstream_error",
-                    "code": 502,
-                }
-            }
-            yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
-
-        # Stream completed successfully
-        qw_client.record_success()
-
-        # After stream ends: check for tool calls in both content and think_content
-        if has_tools and (tool_mode or full_think or full_content):
-            # Try think_content first (thinking mode puts tool calls there)
-            source = full_think if full_think else full_content
-            parsed = parse_tool_calls_xml(source, valid_tool_names=valid_tool_names)
-            # Also try main content if think didn't have it
-            if not parsed and full_content:
-                parsed = parse_tool_calls_xml(
-                    full_content, valid_tool_names=valid_tool_names
-                )
-
-            # Auto-continue if truncated
-            if not parsed and detect_truncated_tool_call(source or full_content):
-                log.info("Stream: detected truncated tool_call, attempting continuation...")
-                cont_prompt = build_continuation_prompt(source or full_content)
-                try:
-                    cont_messages = [{"role": "user", "content": cont_prompt}]
-                    cont_result = await qw_client.chat(cont_messages, model, deep_search)
-                    cont_content = cont_result.get("content", "")
-                    # Deduplicate overlap before combining
-                    combined = deduplicate_continuation(source or full_content, cont_content)
-                    parsed = parse_tool_calls_xml(
-                        combined, valid_tool_names=valid_tool_names
-                    )
-                    if parsed:
-                        log.info("Stream continuation got %d tool calls", len(parsed))
-                except Exception as e:
-                    log.warning("Stream continuation failed: %s", e)
-
-            if parsed:
-                # Deobfuscate tool names back to original
-                parsed = _tool_obfuscator.deobfuscate_tool_calls(parsed)
-                # Coerce parameter names to match schema
-                parsed = coerce_tool_arguments(parsed)
-                for idx, tc in enumerate(parsed):
-                    tc_delta = {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [{
-                            "index": idx,
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["function"]["name"],
-                                "arguments": tc["function"]["arguments"],
-                            },
-                        }],
-                    }
-                    yield f"data: {json.dumps(_make_chunk(tc_delta), ensure_ascii=False)}\n\n"
-                final_chunk = _make_chunk({}, finish_reason="tool_calls")
-                yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
-                yield "data: [DONE]\n\n"
-                return
-
-        # Normal finish
-        final_chunk = _make_chunk({}, finish_reason="stop")
-        yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
 
     @app.post("/v1/images/generations")
     async def image_generations(body: ImageGenerationRequest, request: Request):

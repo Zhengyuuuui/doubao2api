@@ -3,7 +3,7 @@
 import json
 import os
 
-from util import parse_dur
+from .util import parse_dur
 
 DEFAULT_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.32.6")

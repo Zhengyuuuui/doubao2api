@@ -15,7 +15,6 @@ usage.jsonl
 
 # 浏览器登录态
 .doubao_browser/
-.qianwen_browser/
 
 # 运行时日志
 bridge.log

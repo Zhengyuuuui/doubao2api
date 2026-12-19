@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""整合层：laoin 多模态后端 + 我们的号池/密钥/签到/控制台。
+"""整合层：浏览器多模态后端（doubao2api.browser）+ 号池 / 密钥 / 签到 / 本地 CLI / 控制台。
 
-- laoin 的 create_app 提供多模态/生成/文件/工具/千问/浏览器QR 端点（/v1/*、/admin、/auth）
+- doubao2api.browser 的 create_app 提供多模态/生成/文件/工具/浏览器 QR 端点（/v1/*、/admin、/auth）
 - 我们追加号池 chat（/v1/pool/*）与号池管理/控制台端点（/api/*、/、/healthz）
 """
 import asyncio
@@ -14,16 +14,17 @@ import time
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from laoin.unified_server import create_app
-from laoin.chrome_launcher import DEFAULT_CDP_URL
-from config import load_config, model_list
-from compat import (anthropic_error, anthropic_stream_gen, anthropic_to_internal,
+from ..browser.unified_server import create_app
+from ..browser.chrome_launcher import DEFAULT_CDP_URL
+from ..config import load_config, model_list
+from ..paths import WEB_DIR
+from .compat import (anthropic_error, anthropic_stream_gen, anthropic_to_internal,
                     anthropic_whole_response, mcp_authorized, mcp_handle,
                     responses_stream_gen, responses_to_internal,
                     responses_whole_response)
-from server import Server
-import local_cli
-from util import logf, mask_key, random_hex
+from ..core.server import Server
+from . import local_cli
+from ..util import logf, mask_key, random_hex
 
 
 def _wrap_cors(app, cfg):
@@ -92,9 +93,9 @@ def _wrap_pool_chat_dispatch(app, cfg, srv):
     """让标准 OpenAI 路径 /v1/chat/completions 也支持号池模型。
 
     模型属于控制台「模型」页（cfg["models"]）时走号池（与 /v1/pool/chat/completions 等价）；
-    其他模型（laoin 的 qianwen / doubao-think 等浏览器链路模型）原样交回 laoin 处理。
+    其他模型（浏览器链路的 doubao / doubao-think 等网页模型）原样交回浏览器反代处理。
     """
-    from compat import parse_model_modifiers
+    from .compat import parse_model_modifiers
     pool_models = set(model_list(cfg))
 
     async def _asgi_json(send, status, obj):
@@ -168,12 +169,12 @@ def _wrap_pool_chat_dispatch(app, cfg, srv):
 
 def build_app():
     """构造 FastAPI app 并返回 (app, srv)。"""
-    laoin_api_key = os.environ.get("DOUBAO_API_KEY", "") or None
-    laoin_rpm = float(os.environ.get("DOUBAO_RPM_LIMIT", "20"))
+    browser_api_key = os.environ.get("DOUBAO_API_KEY", "") or None
+    browser_rpm = float(os.environ.get("DOUBAO_RPM_LIMIT", "20"))
 
-    # laoin 多模态后端（自带 lifespan 启动浏览器）
-    app = create_app(api_key=laoin_api_key, rpm_limit=laoin_rpm)
-    # 去掉 laoin 自带的 /v1/models（它返回的是浏览器链路的 qianwen/doubao 多模态模型清单），
+    # 浏览器多模态后端（自带 lifespan 启动浏览器）
+    app = create_app(api_key=browser_api_key, rpm_limit=browser_rpm)
+    # 去掉浏览器后端自带的 /v1/models（它返回的是浏览器链路的 doubao 网页模型清单），
     # 由下面用号池模型（即控制台「模型」页的模型）接管标准 OpenAI /v1/models。
     app.router.routes = [
         r for r in app.router.routes
@@ -210,7 +211,7 @@ def build_app():
 
     # ---------- 浏览器态 / Cookie 辅助 ----------
     def _browser_client(request: Request):
-        """取 laoin 在 app.state 上暴露的 BrowserClient（未启动时为 None）。"""
+        """取浏览器后端在 app.state 上暴露的 BrowserClient（未启动时为 None）。"""
         return getattr(request.app.state, "browser", None)
 
     def _parse_cookie_str(text):
@@ -293,9 +294,9 @@ def build_app():
 
     @app.get("/v1/browser/models")
     async def v1_browser_models(request: Request):
-        """laoin 浏览器链路（豆包网页对话 / 通义千问 / 生成类占位）的模型清单。"""
+        """浏览器链路（豆包网页对话 / 图片 / 音乐 / 视频占位）的模型清单。"""
         _pool_auth(request)
-        from laoin.unified_server import ALL_MODELS
+        from ..browser.unified_server import ALL_MODELS
         return {"object": "list", "data": ALL_MODELS}
 
     @app.get("/v1/models/{model_id:path}")
@@ -413,7 +414,7 @@ def build_app():
     # ---------- 独立登录页（可作为链接分发） ----------
     @app.get("/login", response_class=HTMLResponse)
     def login_page():
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "login.html")
+        path = os.path.join(WEB_DIR, "login.html")
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return HTMLResponse(f.read())

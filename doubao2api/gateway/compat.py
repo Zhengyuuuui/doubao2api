@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from util import new_uuid, short_hash, logf
+from ..util import new_uuid, short_hash, logf
 
 TOOL_CALL_OPEN_TAG = "<doubao_tool_call>"
 TOOL_CALL_CLOSE_TAG = "</doubao_tool_call>"
@@ -550,7 +550,7 @@ def prepare_chat_meta(srv, req):
     cfg = srv.cfg
     mod = parse_model_modifiers(cfg, req.get("model") or "")
     base_model = mod["base_model"]
-    from config import resolve_model
+    from ..config import resolve_model
     model_key = resolve_model(cfg, base_model)
     effort = normalize_effort(req.get("reasoning_effort") or "")
     if not effort:
@@ -573,7 +573,7 @@ def prepare_chat_meta(srv, req):
         max_tokens = 0
     so = req.get("stream_options") if isinstance(req.get("stream_options"), dict) else {}
     include_usage = bool(req.get("_include_usage") or so.get("include_usage"))
-    from doubao import msg_text
+    from ..core.doubao import msg_text
     prompt_tokens = 0
     for m in req.get("messages") or []:
         if isinstance(m, dict):
@@ -761,7 +761,7 @@ def _anthropic_event(event, data):
 
 def _pump_into_queue(resp, sink):
     import threading
-    from doubao import pump
+    from ..core.doubao import pump
 
     def worker():
         try:
@@ -780,7 +780,7 @@ def _pump_into_queue(resp, sink):
 
 
 def _drain_sink_sync(resp):
-    from doubao import AccumSink, pump
+    from ..core.doubao import AccumSink, pump
     sink = AccumSink()
     err = None
     try:
@@ -915,7 +915,7 @@ def anthropic_stream_gen(srv, req, raw, key_id):
     tools = meta.get("tools") or tools
     tool_choice = meta.get("tool_choice") or tool_choice
 
-    from doubao import QueueSink
+    from ..core.doubao import QueueSink
     sink = QueueSink()
     _pump_into_queue(resp, sink)
     conv_key = srv._conv_key(req, raw, key_id)
@@ -1389,7 +1389,7 @@ def responses_stream_gen(srv, req, raw, key_id):
     max_tokens = meta.get("max_tokens") or 0
     prompt_tokens = meta.get("prompt_tokens") or 0
 
-    from doubao import QueueSink
+    from ..core.doubao import QueueSink
     sink = QueueSink()
     _pump_into_queue(resp, sink)
     conv_key = srv._conv_key(req, raw, key_id)
