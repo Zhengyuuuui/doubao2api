@@ -263,5 +263,13 @@
     "enabled": true,
     "interval": "6h",
     "warmup": "60s"
+  },
+  "local_cli": {
+    "enabled": true,
+    "bin": "doubao",
+    "workspace": "",
+    "permission_mode": "always_allow",
+    "timeout_seconds": 600,
+    "extra_args": []
   }
 }

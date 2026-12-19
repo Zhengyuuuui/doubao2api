@@ -7,6 +7,7 @@
 - 控制台内完成 Cookie 获取、手机号登录、Cookie 保活、每日签到、模型管理、在线测试
 - 浏览器后端默认复用本机 Chrome 的调试端口（`9366`），可改端口，也支持回退内置 Chromium
 - 额外协议兼容：Anthropic `/v1/messages`、OpenAI Responses `/v1/responses`、通用工具调用桥（OpenAI / Anthropic tools）、图片识图（`image_url` / base64 / 远程链接）、CORS、思考强度模型后缀（`-nothink` / `-low` / `-medium` / `-high` / `-max` 等）、内置 MCP Server（`/mcp`）
+- 本地执行：把本机已登录的 [豆包 CLI](https://www.npmjs.com/package/@bytedance/doubao-cli)（`doubao -p`）包装成 OpenAI 兼容端点 `/v1/local/chat/completions`，其他 agent 可直接调用模型在本机工作区读写文件、执行命令
 
 ## 快速开始
 
@@ -150,6 +151,10 @@ resp = client.chat.completions.create(
 | `reasoning_mode` | 思考过程输出格式：`reasoning_content`（默认）或 `think_tag`（`<think>...</think>` 内联在正文） |
 | `cors.enabled` / `cors.allow_origins` | `/v1/*` 与 `/responses` 的跨域配置，默认开启且允许 `*` |
 | `mcp.token` / `mcp.allow_public` / `mcp.exec_timeout_seconds` | 内置 MCP Server：未配 token 时仅限本机回环访问；Bash 超时默认 30 秒 |
+| `local_cli.enabled` / `local_cli.bin` | 是否开启本地 CLI 端点；CLI 可执行文件（默认 `doubao`，找不到时自动搜索 nvm 目录） |
+| `local_cli.workspace` | 本地任务的默认工作区（空则回退 `work_mode.workspace`，再回退进程当前目录） |
+| `local_cli.permission_mode` | 传给 CLI 的权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
+| `local_cli.timeout_seconds` | 单次本地任务超时，默认 600 秒 |
 
 ## 兼容协议与增强
 
@@ -224,6 +229,29 @@ JSON-RPC 2.0（Streamable HTTP）端点，提供 `Bash` / `Read` / `Write` / `Li
 - 鉴权：配置 `mcp.token`（或环境变量 `DOUBAO2API_MCP_TOKEN`）后需携带 `Authorization: Bearer <token>`、`x-api-key` 或 `?token=`；未配置 token 时仅允许本机回环访问（除非显式 `mcp.allow_public=true`）。
 - 支持方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`。
 
+### 本地执行（豆包 CLI 封装）：`/v1/local/*`
+
+前提：本机安装并登录豆包 CLI（`npm install -g @bytedance/doubao-cli`，`doubao login`），网关通过 subprocess 调 `doubao -p ... --output-format stream-json` 完成本地任务：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/local/status` | CLI 是否可用、版本、工作区、后台服务状态（需 API Key） |
+| GET | `/v1/local/models` | 通过 `doubao model list --json` 获取 CLI 可用模型列表 |
+| POST | `/v1/local/chat/completions` | OpenAI 兼容对话，支持 `stream`、`model`、`reasoning_effort`、`workspace`、`permission_mode` |
+
+```bash
+# 非流式：在 /path/to/project 下让本地 agent 干活
+curl -s http://127.0.0.1:8800/v1/local/chat/completions \
+  -H 'Authorization: Bearer <你的密钥>' -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4-flash","workspace":"/path/to/project",
+       "messages":[{"role":"user","content":"列出当前目录文件并总结项目结构"}]}'
+```
+
+- `model` 沿用我们的模型名/别名（`deepseek-v4-flash` 等，自动映射成 CLI 的模型 ID），支持 `-low`/`-high`/`-nothink` 等后缀映射到 `--effort`；
+- `workspace` 缺省取 `local_cli.workspace`；该端点会修改本机文件/执行命令，**请像保护管理接口一样保护 API Key**；
+- 非流式响应除标准字段外还带 `local_cli`（`session_id`、`workspace`、`tool_calls` 工具调用记录与结果摘要）；
+- 若要在 `Chat` 客户端里直接转发到本地执行，可把 OpenAI Base URL 指向 `http://127.0.0.1:8800/v1/local`。
+
 ### CORS
 
 默认对 `/v1/*` 和 `/responses` 开启跨域：自动处理 `OPTIONS` 预检（`204`）、回显允许的 `Origin`、允许 `Authorization` / `Content-Type` / `x-api-key` / `anthropic-version` 等请求头。可通过 `cors.enabled=false` 关闭，或用 `cors.allow_origins` 限定来源。
@@ -239,6 +267,8 @@ JSON-RPC 2.0（Streamable HTTP）端点，提供 `Bash` / `Read` / `Write` / `Li
 | POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
 | POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
 | POST/GET | `/mcp` | 内置 MCP Server（JSON-RPC 2.0） |
+| GET | `/v1/local/status` / `/v1/local/models` | 本地 CLI 状态 / 模型列表 |
+| POST | `/v1/local/chat/completions` | 把本机 doubao CLI 包装成 OpenAI 对话（本地工作区执行任务） |
 
 多模态网页反代（laoin，见控制台「多模态」页）：
 

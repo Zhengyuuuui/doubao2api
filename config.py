@@ -49,6 +49,14 @@ def load_config(path):
     mcp.setdefault("allow_public", False)
     mcp.setdefault("exec_timeout_seconds", 30)
 
+    lc = c.setdefault("local_cli", {})
+    lc.setdefault("enabled", True)
+    lc.setdefault("bin", "doubao")
+    lc.setdefault("workspace", "")
+    lc.setdefault("permission_mode", "always_allow")
+    lc.setdefault("timeout_seconds", 600)
+    lc.setdefault("extra_args", [])
+
     up = c.setdefault("upstream", {})
     up.setdefault("chat_url", "https://www.doubao.com/chat/completion")
     up.setdefault("user_agent", DEFAULT_USER_AGENT)

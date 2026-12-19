@@ -67,6 +67,17 @@ def _collect_quota(v, out):
             _collect_quota(child, out)
 
 
+def _cookie_value(cookie, key):
+    """从 Cookie 字符串里取某个字段的值。"""
+    for part in (cookie or "").split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == key:
+                return v.strip()
+    return ""
+
+
 def _set_cookie_of(resp):
     """把响应的 Set-Cookie 压成请求头格式（只取 name=value）。"""
     try:
@@ -1010,8 +1021,15 @@ class Server:
         return out
 
     # ---------- 签到 ----------
-    def _do_checkin(self, name, cookie, dev):
+    def _do_checkin(self, name, cookie, dev, local_app_id=""):
         res = {"name": name, "status": "error", "message": "", "ts": int(time.time())}
+        # 网页版 Cookie（aid=497858）不支持接口自动签到，上游返回 710010702 且可能影响额度；
+        # 与上游保持一致：直接跳过并提示去豆包电脑版手动签到
+        if str(local_app_id or "").strip() == "497858":
+            res["status"] = "no_campaign"
+            res["message"] = ("网页版 Cookie（aid=497858）不支持接口自动签到（防触发 710010702 吞额度），"
+                              "请在豆包电脑版手动签到；对话与看图完全正常")
+            return res
         if not cookie:
             res["message"] = "无 Cookie"
             return res
@@ -1028,6 +1046,9 @@ class Server:
         headers = {"Content-Type": "application/json", "Accept": "application/json",
                    "Referer": "https://www.doubao.com/",
                    "User-Agent": self.cfg["upstream"]["user_agent"], "Cookie": cookie}
+        csrf = _cookie_value(cookie, "passport_csrf_token")
+        if csrf:
+            headers["X-Tt-Passport-Csrf-Token"] = csrf
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             resp = urllib.request.urlopen(req, timeout=30)
@@ -1048,6 +1069,8 @@ class Server:
         msg = payload.get("msg", "")
         message = payload.get("message", "")
         data = payload.get("data") or {}
+        if code != 0:
+            self._log("checkin_raw acct=%s http=%d body=%s", name, status, truncate(raw, 300))
 
         if status == 200 and code == 0 and data.get("idempotent"):
             res["status"] = "already"
@@ -1075,7 +1098,7 @@ class Server:
             targets = [(n, a) for n, a in self.accs.items() if not only or n == only]
         out = []
         for n, a in targets:
-            r = self._do_checkin(n, a.get("cookie"), a.get("device_id"))
+            r = self._do_checkin(n, a.get("cookie"), a.get("device_id"), a.get("local_app_id", ""))
             with self.checkin_lock:
                 self.last_checkin[n] = r
             self._log("checkin acct=%s status=%s msg=%s", r["name"], r["status"], r["message"])
@@ -1357,7 +1380,8 @@ class Server:
                     "account": sess.get("account", "")}, 200
 
     # ---------- 控制台账号 CRUD（accounts.json） ----------
-    def _upsert_account_file(self, name, cookie, device_id, web_id, note, enabled):
+    def _upsert_account_file(self, name, cookie, device_id, web_id, note, enabled,
+                             local_app_id=""):
         accounts = self._load_accounts_file()
         prof = self._fetch_profile(cookie)
         found = False
@@ -1367,13 +1391,15 @@ class Server:
                           "note": note or "", "enabled": enabled})
                 if prof:
                     a.update(prof)
+                if local_app_id:
+                    a["local_app_id"] = str(local_app_id)
                 a.setdefault("local_app_id", "582478")
                 found = True
                 break
         if not found:
             entry = {"name": name, "cookie": cookie, "device_id": device_id or "",
                      "web_id": web_id or "", "note": note or "",
-                     "local_app_id": "582478", "enabled": enabled}
+                     "local_app_id": str(local_app_id or "582478"), "enabled": enabled}
             entry.update(prof)
             accounts.append(entry)
         self._save_accounts_file(accounts)

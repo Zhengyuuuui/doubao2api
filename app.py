@@ -22,6 +22,7 @@ from compat import (anthropic_error, anthropic_stream_gen, anthropic_to_internal
                     responses_stream_gen, responses_to_internal,
                     responses_whole_response)
 from server import Server
+import local_cli
 from util import logf, mask_key, random_hex
 
 
@@ -397,7 +398,8 @@ def build_app():
         if not cookie:
             raise HTTPException(status_code=400, detail="没有读到 doubao 域 Cookie")
         name = (body.get("name") or "").strip() or "browser-main"
-        reload_res = srv._upsert_account_file(name, cookie, "", "", "导入自网页反代登录", True)
+        reload_res = srv._upsert_account_file(name, cookie, "", "", "导入自网页反代登录", True,
+                                              local_app_id="497858")
         logf("从浏览器导入账号 %s（%d 个 cookie）", name, len(cookies))
         return {"ok": True, "account": {"name": name, "cookie_len": len(cookie)},
                 "reload": reload_res}
@@ -592,6 +594,44 @@ def build_app():
         if payload is None:
             return Response(status_code=202)
         return JSONResponse(payload, status_code=status)
+
+    # ---------- 本地执行：把本机 doubao CLI 包装成 OpenAI 兼容端点（/v1/local/*）----------
+    @app.get("/v1/local/status")
+    def local_cli_status(request: Request):
+        _pool_auth(request)
+        return local_cli.status(cfg)
+
+    @app.get("/v1/local/models")
+    def local_cli_models(request: Request):
+        _pool_auth(request)
+        return local_cli.list_models(cfg)
+
+    @app.post("/v1/local/chat/completions")
+    async def local_cli_chat(request: Request):
+        key_id = _pool_auth(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": {"message": "请求体不是合法 JSON",
+                                           "type": "invalid_request_error", "code": "bad_json"}},
+                                status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": {"message": "请求体必须是 JSON 对象",
+                                           "type": "invalid_request_error"}},
+                                status_code=400)
+        try:
+            local_cli.build_command(cfg, body)
+        except Exception as e:
+            return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error"}},
+                                status_code=400)
+        if body.get("stream"):
+            return StreamingResponse(local_cli.stream_chat(cfg, srv, body, key_id),
+                                     media_type="text/event-stream")
+        payload, err = await asyncio.to_thread(local_cli.chat_whole, cfg, srv, body, key_id)
+        if err:
+            return JSONResponse({"error": {"message": err, "type": "api_error",
+                                           "code": "local_cli_error"}}, status_code=502)
+        return JSONResponse(payload)
 
     wrapped = _wrap_cors(app, cfg)
     return wrapped, srv
