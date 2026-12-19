@@ -290,8 +290,8 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/pool/models` | 模型列表（含 `context_length`） |
-| POST | `/v1/pool/chat/completions` | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
+| GET | `/v1/pool/models`（标准 `/v1/models` 同） | 模型列表（含 `context_length`，即控制台「模型」页里的模型；`/v1/models/{id}` 单个查询） |
+| POST | `/v1/pool/chat/completions`（标准 `/v1/chat/completions` 对号池模型同） | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
 | POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
 | POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
 | POST/GET | `/mcp` | 内置 MCP Server（JSON-RPC 2.0） |
@@ -302,7 +302,7 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 
 | 路径 | 说明 |
 |---|---|
-| `/v1/chat/completions` | 浏览器链路的对话 |
+| `/v1/chat/completions` | 请求模型属于号池（`config.json` 的 `models`）时转号池；其余模型（qianwen / doubao-think 等）走浏览器链路 |
 | `/v1/images/generations` `/v1/images/upload` | 图片生成与上传 |
 | `/v1/video/generations` `/v1/audio/generations` | 视频 / 音乐 |
 | `/v1/files` `/v1/files/download` `/v1/chat/completions/with-file` | 文件上传与带文件对话 |

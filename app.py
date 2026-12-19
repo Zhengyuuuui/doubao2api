@@ -88,6 +88,84 @@ def _wrap_cors(app, cfg):
     return wrapped
 
 
+def _wrap_pool_chat_dispatch(app, cfg, srv):
+    """让标准 OpenAI 路径 /v1/chat/completions 也支持号池模型。
+
+    模型属于控制台「模型」页（cfg["models"]）时走号池（与 /v1/pool/chat/completions 等价）；
+    其他模型（laoin 的 qianwen / doubao-think 等浏览器链路模型）原样交回 laoin 处理。
+    """
+    from compat import parse_model_modifiers
+    pool_models = set(model_list(cfg))
+
+    async def _asgi_json(send, status, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def wrapped(scope, receive, send):
+        if (scope.get("type") != "http" or scope.get("method") != "POST"
+                or scope.get("path") != "/v1/chat/completions"):
+            return await app(scope, receive, send)
+        chunks = []
+        more = True
+        while more:
+            msg = await receive()
+            chunks.append(msg.get("body", b"") or b"")
+            more = bool(msg.get("more_body", False))
+        raw = b"".join(chunks)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = None
+        model = ""
+        if isinstance(body, dict):
+            model = str(body.get("model") or "").strip()
+        in_pool = False
+        if model:
+            try:
+                base = parse_model_modifiers(cfg, model)["base_model"]
+                in_pool = base in pool_models
+            except Exception:
+                in_pool = False
+        replayed = [False]
+
+        async def replay_receive():
+            if not replayed[0]:
+                replayed[0] = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return await receive()
+
+        if not in_pool:
+            return await app(scope, replay_receive, send)
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in (scope.get("headers") or [])}
+        tok = headers.get("x-api-key", "").strip()
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+        key = srv._lookup_key(tok)
+        if not key:
+            await _asgi_json(send, 401, {"error": {"message": "invalid api key",
+                                                   "type": "invalid_request_error"}})
+            return
+        key_id = key["id"]
+        if body.get("stream"):
+            resp = StreamingResponse(srv.chat_stream_gen(body, raw, key_id),
+                                     media_type="text/event-stream")
+            await resp(scope, replay_receive, send)
+            return
+        payload, err = await asyncio.to_thread(srv.chat_whole, body, raw, key_id)
+        if err:
+            await _asgi_json(send, 502, {"error": {"message": err, "type": "api_error"}})
+            return
+        await _asgi_json(send, 200, payload)
+
+    return wrapped
+
+
 def build_app():
     """构造 FastAPI app 并返回 (app, srv)。"""
     laoin_api_key = os.environ.get("DOUBAO_API_KEY", "") or None
@@ -95,6 +173,13 @@ def build_app():
 
     # laoin 多模态后端（自带 lifespan 启动浏览器）
     app = create_app(api_key=laoin_api_key, rpm_limit=laoin_rpm)
+    # 去掉 laoin 自带的 /v1/models（它返回的是浏览器链路的 qianwen/doubao 多模态模型清单），
+    # 由下面用号池模型（即控制台「模型」页的模型）接管标准 OpenAI /v1/models。
+    app.router.routes = [
+        r for r in app.router.routes
+        if not (getattr(r, "path", None) == "/v1/models" and
+                "GET" in (getattr(r, "methods", None) or set()))
+    ]
 
     cfg = load_config(os.environ.get("DOUBAO2API_CONFIG", "config.json"))
     srv = Server(cfg)
@@ -181,9 +266,7 @@ def build_app():
             raise HTTPException(status_code=502, detail=err)
         return JSONResponse(payload)
 
-    @app.get("/v1/pool/models")
-    async def pool_models(request: Request):
-        _pool_auth(request)
+    def _pool_models_payload():
         data = []
         for m in model_list(cfg):
             win = cfg["work_mode"]["total_window_size"]
@@ -197,6 +280,24 @@ def build_app():
                 item["max_tokens"] = n
             data.append(item)
         return {"object": "list", "data": data}
+
+    @app.get("/v1/pool/models")
+    async def pool_models(request: Request):
+        _pool_auth(request)
+        return _pool_models_payload()
+
+    @app.get("/v1/models")
+    async def v1_models(request: Request):
+        _pool_auth(request)
+        return _pool_models_payload()
+
+    @app.get("/v1/models/{model_id:path}")
+    async def v1_model_by_id(model_id: str, request: Request):
+        _pool_auth(request)
+        for m in _pool_models_payload()["data"]:
+            if m["id"] == model_id:
+                return m
+        raise HTTPException(status_code=404, detail="model not found: " + model_id)
 
     # ---------- 管理接口（GET）----------
     @app.get("/api/status")
@@ -633,5 +734,6 @@ def build_app():
                                            "code": "local_cli_error"}}, status_code=502)
         return JSONResponse(payload)
 
+    app = _wrap_pool_chat_dispatch(app, cfg, srv)
     wrapped = _wrap_cors(app, cfg)
     return wrapped, srv
