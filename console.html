@@ -367,7 +367,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       <button class="tab" data-go="home" aria-current="page"><span class="ic">◈</span>概览</button>
       <button class="tab" data-go="accounts"><span class="ic">◇</span>账号</button>
       <button class="tab" data-go="pool"><span class="ic">◎</span>号池</button>
-      <button class="tab" data-go="keys"><span class="ic">⚿</span>密钥</button>
+      <button class="tab" data-go="keys"><span class="ic">⚿</span>密钥与网关</button>
       <div class="nav-cap" style="padding-top:10px">调试</div>
       <button class="tab" data-go="models"><span class="ic">▤</span>模型</button>
       <button class="tab" data-go="lab"><span class="ic">⌁</span>测试台</button>
@@ -707,8 +707,8 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
     <section class="pane" data-pane="keys">
       <div class="pane-head">
         <div>
-          <h1>密钥</h1>
-          <p>下发给 OpenAI 兼容客户端的 Bearer Token</p>
+          <h1>密钥与网关</h1>
+          <p>下发给 OpenAI 兼容客户端的 Bearer Token 与各模式请求端点</p>
         </div>
         <div class="grow"></div>
         <button class="btn" id="btnPullKeys">刷新</button>
@@ -717,14 +717,20 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       <div class="card">
         <div class="card-h"><h2>请求端点</h2><div class="grow"></div><span class="chip chip-idle" id="epOrigin">—</span></div>
         <div class="card-b">
+          <div class="row" id="epModes" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">
+            <button class="btn btn-sm btn-primary" data-ep-mode="pool">号池 · Work（推荐）</button>
+            <button class="btn btn-sm" data-ep-mode="browser">豆包网页 Chat（laoin）</button>
+            <button class="btn btn-sm" data-ep-mode="local">本地 CLI</button>
+          </div>
           <div class="tablewrap">
             <table class="data">
               <thead><tr><th>用途</th><th>Base URL</th><th>端点</th><th>鉴权</th><th>操作</th></tr></thead>
               <tbody id="tbEndpoints"></tbody>
             </table>
           </div>
-          <div class="hint" style="margin-top:10px">
-            按当前访问地址 <code id="epOriginText">—</code> 实时生成（不是写死的示例）。客户端里的 Base URL 只需填上表对应值，OpenAI SDK 会自动拼上 <code>/chat/completions</code>。
+          <div class="hint" id="epNote" style="margin-top:10px"></div>
+          <div class="hint" style="margin-top:8px">
+            按当前访问地址 <code id="epOriginText">—</code> 实时生成（不是写死的示例）。客户端里的 Base URL 填上表对应值即可，OpenAI SDK 会自动拼上 <code>/chat/completions</code>。切换只改变本页展示的地址预设；实际走哪条链路由请求的模型决定（号池模型 → 号池，<code>qianwen</code>/<code>doubao</code> 网页模型 → laoin 浏览器链路，<code>/v1/local/*</code> → 本地 CLI）。
           </div>
         </div>
       </div>
@@ -1671,30 +1677,71 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
   })();
 
   /* ---------------- 密钥 ---------------- */
+  let epMode = 'pool';
+  const EP_PRESETS = {
+    pool: {
+      note: '号池 · Work：模型为控制台「模型」页里的号池模型（config.json 的 models），走豆包 /chat/completion 工作模式 / 网页对话，支持 tools、图片、work_mode；/v1/messages 与 /v1/responses 也在这条链路。',
+      rows: [
+        ['OpenAI 对话（推荐）', '/v1', '/v1/chat/completions', 'Authorization: Bearer <密钥>'],
+        ['OpenAI 模型列表', '/v1', '/v1/models', 'Authorization: Bearer <密钥>'],
+        ['号池专用对话（等价）', '/v1/pool', '/v1/pool/chat/completions', 'Authorization: Bearer <密钥>'],
+        ['号池专用模型列表', '/v1/pool', '/v1/pool/models', 'Authorization: Bearer <密钥>'],
+        ['Anthropic Messages', '/v1', '/v1/messages', 'x-api-key: <密钥>'],
+        ['OpenAI Responses', '/v1', '/v1/responses', 'Authorization: Bearer <密钥>'],
+        ['MCP Server', '', '/mcp', '本机回环 / mcp.token'],
+      ],
+    },
+    browser: {
+      note: '豆包网页 Chat / 多模态（laoin 浏览器链路，后端用本机 Chrome 9366）：模型为 doubao / doubao-pro / doubao-think / doubao-expert + 16 个通义千问（qianwen* / Qwen*）+ doubao-image / doubao-music / doubao-video 占位，模型清单见 /v1/browser/models。',
+      rows: [
+        ['豆包网页对话', '/v1', '/v1/chat/completions', 'Authorization: Bearer <密钥>'],
+        ['laoin 模型列表', '/v1', '/v1/browser/models', 'Authorization: Bearer <密钥>'],
+        ['图片生成', '/v1', '/v1/images/generations', 'Authorization: Bearer <密钥>'],
+        ['图片上传', '/v1', '/v1/images/upload', 'Authorization: Bearer <密钥>'],
+        ['视频生成', '/v1', '/v1/video/generations', 'Authorization: Bearer <密钥>'],
+        ['音乐生成', '/v1', '/v1/audio/generations', 'Authorization: Bearer <密钥>'],
+      ],
+    },
+    local: {
+      note: '本地执行（本机 doubao CLI 封装）：任务在 workspace 里由 CLI 真实读写文件 / 执行命令，模型名可沿用号池别名（映射到 CLI 模型 ID），模型清单见 /v1/local/models。',
+      rows: [
+        ['本地对话（CLI）', '/v1/local', '/v1/local/chat/completions', 'Authorization: Bearer <密钥>'],
+        ['CLI 模型列表', '/v1/local', '/v1/local/models', 'Authorization: Bearer <密钥>'],
+        ['CLI 状态', '/v1/local', '/v1/local/status', 'Authorization: Bearer <密钥>'],
+      ],
+    },
+  };
+
   function renderEndpoints() {
     const origin = (location.origin || '').replace(/\/+$/, '');
     q('#epOrigin').textContent = origin.replace(/^https?:\/\//, '');
     q('#epOriginText').textContent = origin;
-    const rows = [
-      ['号池对话（推荐）', '/v1/pool', '/v1/pool/chat/completions', 'Authorization: Bearer <密钥>'],
-      ['本地执行（豆包 CLI）', '/v1/local', '/v1/local/chat/completions', 'Authorization: Bearer <密钥>'],
-      ['Anthropic Messages', '/v1', '/v1/messages', 'x-api-key: <密钥>'],
-      ['OpenAI Responses', '/v1', '/v1/responses', 'Authorization: Bearer <密钥>'],
-      ['多模态网页反代（laoin）', '/v1', '/v1/chat/completions', 'Authorization: Bearer <密钥>'],
-    ];
-    fill(q('#tbEndpoints'), rows.map((r) => {
-      const base = origin + r[1], ep = origin + r[2];
+    document.querySelectorAll('#epModes [data-ep-mode]').forEach((b) => {
+      b.classList.toggle('btn-primary', b.dataset.epMode === epMode);
+    });
+    const preset = EP_PRESETS[epMode] || EP_PRESETS.pool;
+    q('#epNote').textContent = preset.note;
+    fill(q('#tbEndpoints'), preset.rows.map((r) => {
+      const base = r[1] ? origin + r[1] : origin;
+      const ep = origin + r[2];
       return '<tr>' +
         '<td>' + esc(r[0]) + '</td>' +
         '<td class="mono">' + esc(base) + '</td>' +
         '<td class="mono">' + esc(ep) + '</td>' +
         '<td class="mono">' + esc(r[3]) + '</td>' +
         '<td><div class="row" style="gap:6px">' +
-          '<button class="btn btn-sm" data-ep-copy="' + esc(base) + '">复制 Base URL</button>' +
+          (r[1] ? '<button class="btn btn-sm" data-ep-copy="' + esc(base) + '">复制 Base URL</button>' : '') +
           '<button class="btn btn-sm" data-ep-copy="' + esc(ep) + '">复制端点</button>' +
         '</div></td></tr>';
     }), 5, '');
   }
+
+  q('#epModes').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-ep-mode]');
+    if (!b) return;
+    epMode = b.dataset.epMode;
+    renderEndpoints();
+  });
 
   q('#tbEndpoints').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-ep-copy]');

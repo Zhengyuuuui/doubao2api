@@ -291,6 +291,13 @@ def build_app():
         _pool_auth(request)
         return _pool_models_payload()
 
+    @app.get("/v1/browser/models")
+    async def v1_browser_models(request: Request):
+        """laoin 浏览器链路（豆包网页对话 / 通义千问 / 生成类占位）的模型清单。"""
+        _pool_auth(request)
+        from laoin.unified_server import ALL_MODELS
+        return {"object": "list", "data": ALL_MODELS}
+
     @app.get("/v1/models/{model_id:path}")
     async def v1_model_by_id(model_id: str, request: Request):
         _pool_auth(request)

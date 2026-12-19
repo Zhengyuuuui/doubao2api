@@ -291,6 +291,7 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/v1/pool/models`（标准 `/v1/models` 同） | 模型列表（含 `context_length`，即控制台「模型」页里的模型；`/v1/models/{id}` 单个查询） |
+| GET | `/v1/browser/models` | laoin 浏览器链路的模型清单（`doubao*` / `qianwen*` / `doubao-image/music/video`） |
 | POST | `/v1/pool/chat/completions`（标准 `/v1/chat/completions` 对号池模型同） | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
 | POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
 | POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
@@ -315,7 +316,7 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 - **概览**：今日请求 / 消耗 / 延迟、额度、号池状态、两种模式说明与当前默认模式
 - **账号**：手机号登录、Cookie 导入（脚本 / cURL / 本机命令）、已配置账号（含脱敏手机号）
 - **号池**：调度状态、每日签到、Cookie 保活
-- **密钥**：生成 / 启停 / 删除
+- **密钥与网关**：生成 / 启停 / 删除密钥，按模式（号池 · Work / 豆包网页 Chat（laoin）/ 本地 CLI）切换展示当前 origin 下的请求端点与复制按钮
 - **模型**：模型映射与逐个连通性测试
 - **测试台**：流式对话，可切模型、思考强度、模式（跟随配置 / 工作模式 / 网页对话）
 - **多模态**：图片 / 视频 / 音乐 / 文件、浏览器开关
