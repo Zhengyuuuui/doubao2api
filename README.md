@@ -252,6 +252,34 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
 - 非流式响应除标准字段外还带 `local_cli`（`session_id`、`workspace`、`tool_calls` 工具调用记录与结果摘要）；
 - 若要在 `Chat` 客户端里直接转发到本地执行，可把 OpenAI Base URL 指向 `http://127.0.0.1:8800/v1/local`。
 
+#### 之前没实现的能力，是怎么用 CLI 补上的
+
+**之前卡在哪**
+
+- 豆包工作模式有两种运行时：**云电脑**（`agent_task_param.runtime_type=1`，模型在服务端 Linux 沙箱里闭环执行，工具过程对调用方不可见）和 **本地电脑**（`runtime_type=2`，模型只做规划，真正的执行要由已登录的「本地执行端」完成：服务端通过 `tool_local` 队列下发 `cmd_call`，客户端执行 Bash / Read / `local.workspace.apply` 等后再 `upload_tool_call_result` + `msg/complete` 回传）。
+- 我们的网关之前只拿 Cookie 直调 `/chat/completion`，没有本地执行端：带 `runtime_type=2` 时模型决定调用工具后只会下发 `block_type=10019` 的工具块并**挂起等待结果**，不会输出 OpenAI `tool_calls`，更不会读写本机文件；上游的 `agent_bridge` 也只跑通了 `local.workspace.apply`，Bash/Read 等工具未被模型自动选中。
+- 浏览器的「工作 · 本地电脑」选项依赖 `all_devices_v2` 里一台 `is_online=true` 的已登录设备（桌面客户端），离线时点选只会弹出下载客户端的提示。
+
+**CLI 怎么补齐的**
+
+- 官方豆包 CLI（`npm install -g @bytedance/doubao-cli`，`doubao login` 扫码登录，登录态存于 `~/Library/Application Support/doubao_cli`）**自带完整的本地 agent 循环和工具集**（Bash / Read / Write 等）：`doubao -p "<任务>" -C <工作区>` 会在本机真实读写文件、执行命令，并用 `--output-format stream-json` 输出事件流。
+- 网关新增 `local_cli.py` 与 `POST /v1/local/chat/completions`，按请求拼参数调用 CLI：
+  - `model` → CLI 模型 ID（`--model`，沿用我们的别名表映射）；
+  - 模型后缀 / `reasoning_effort`（`low/medium/high/xhigh/max/none`）→ `--effort`；
+  - `workspace`（请求字段，缺省 `local_cli.workspace` → `work_mode.workspace` → 网关当前目录）→ `-C`；
+  - `permission_mode` → `--permission-mode`（默认 `always_allow`）；固定 `--output-format stream-json`。
+- 输出事件映射（`local_cli.py`）：
+  - `stream_event` 的 `content_block_delta.text_delta` → OpenAI 流式 `delta.content`；`thinking_delta` → `delta.reasoning_content`；
+  - `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式对外只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
+  - `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
+- 实测：CLI 直接调用可在工作区创建文件并返回 `tool_calls`；网关 `/v1/local/chat/completions` 的流式、非流式都能在 `/tmp/doubao_cli_test` 下落盘文件并返回文本，`deepseek-v4-flash-low` 后缀也正确映射为 CLI 思考强度。
+
+**额外收获：CLI 还能让本机显示为在线「本地电脑」**
+
+- `doubao --service-start` 后，`/alice/dispatch/all_devices_v2` 中会新增一台在线设备：`app_id=1072024`、`device_id` 等于 `doubao auth status` 打印的设备 ID、`pc_version=2.41.1`、`is_online=true`，供网页 / 手机发起本地任务使用。
+- `/v1/local/*` 不依赖这个常驻服务（每次请求现拉 `doubao -p`、用 CLI 保存的登录态），`doubao --service-stop` 后端点照常可用，只是本机不再出现在在线设备列表。
+- 本地执行改由 CLI 承担后，不再需要 Electron 桌面客户端（`DoubaoWork.app`，约 2.1G）和它内置的 Chromium；MCP Server 仍然保留（供豆包 Connector / IDE 客户端使用）。
+
 ### CORS
 
 默认对 `/v1/*` 和 `/responses` 开启跨域：自动处理 `OPTIONS` 预检（`204`）、回显允许的 `Origin`、允许 `Authorization` / `Content-Type` / `x-api-key` / `anthropic-version` 等请求头。可通过 `cors.enabled=false` 关闭，或用 `cors.allow_origins` 限定来源。
