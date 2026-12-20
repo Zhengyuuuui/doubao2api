@@ -1,50 +1,48 @@
 # doubao2api
 
-把豆包的对话接口封装成 OpenAI 兼容网关：单进程同时提供 **号池对话**（`/v1/pool/*`）、**管理控制台**（`/`）和 **多模态网页反代**（`/v1/*`，图片 / 视频 / 音乐 / 文件）。
+> 豆包工作模式 / 网页协议网关 — 多账号号池、OpenAI / Anthropic / Responses 协议兼容、工具调用桥、图片识图、内置 MCP Server、豆包 CLI 本地执行，单进程自带管理控制台。
 
-- 一个账号的 Cookie 同时支持 **网页对话** 和 **工作模式**（同一端点、同一会话，按请求切换）
-- 多账号号池调度（会话粘性、冷却、鉴权失败停用、大请求预算）
-- 控制台内完成 Cookie 获取、手机号登录、Cookie 保活、每日签到、模型管理、在线测试
-- 浏览器后端默认复用本机 Chrome 的调试端口（`9366`），可改端口，也支持回退内置 Chromium
-- 额外协议兼容：Anthropic `/v1/messages`、OpenAI Responses `/v1/responses`、通用工具调用桥（OpenAI / Anthropic tools）、图片识图（`image_url` / base64 / 远程链接）、CORS、思考强度模型后缀（`-nothink` / `-low` / `-medium` / `-high` / `-max` 等）、内置 MCP Server（`/mcp`）
-- 本地执行：把本机已登录的 [豆包 CLI](https://www.npmjs.com/package/@bytedance/doubao-cli)（`doubao -p`）包装成 OpenAI 兼容端点 `/v1/local/chat/completions`，其他 agent 可直接调用模型在本机工作区读写文件、执行命令
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![OpenAI](https://img.shields.io/badge/OpenAI-Chat%20Completions-412991?logo=openai&logoColor=white)](#-协议与端点)
+[![Anthropic](https://img.shields.io/badge/Anthropic-Messages-D97757)](#-协议增强)
+[![MCP](https://img.shields.io/badge/MCP-内置%20JSON--RPC%202.0-6366f1)](#-内置-mcp-server)
 
-## 快速开始
+> **目录**：[项目简介](#-项目简介) · [最近更新](#-最近更新) · [目录结构](#-目录结构) · [快速开始](#-快速开始) · [模型清单](#-模型清单) · [协议与端点](#-协议与端点) · [协议增强](#-协议与增强) · [本地执行](#-本地执行) · [浏览器链路](#-浏览器链路) · [配置说明](#-配置说明) · [控制台](#-控制台) · [保活与签到](#-cookie-保活与每日签到) · [注意事项](#-注意事项)
 
-```bash
-python3 -m pip install -r requirements.txt
-cp config.example.json config.json      # 按需修改
-python3 main.py -config config.json     # 监听 127.0.0.1:8800
-```
+## 🧭 项目简介
 
-打开 <http://127.0.0.1:8800/> 进入控制台：先在「密钥与网关」页生成一个 `sk-...` 密钥，再到「账号」页把豆包账号入池。
+一个本地运行的 FastAPI 网关：把豆包的对话接口封装成标准 OpenAI / Anthropic 兼容 API，单进程同时提供 **号池对话**、**协议兼容层**、**豆包 CLI 本地执行**、**浏览器多模态反代** 和 **管理控制台**。
 
-### 调用示例
+**核心能力：**
 
-```bash
-# 工作模式（config 默认开启 work_mode.enabled=true 时可省略 work_mode）
-curl -s http://127.0.0.1:8800/v1/pool/chat/completions \
-  -H 'Authorization: Bearer <你的密钥>' -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash","work_mode":true,"messages":[{"role":"user","content":"你好"}]}'
+- **多账号号池**：对话请求按会话粘性调度，支持冷却、鉴权失败停用、大请求预算与多号故障转移
+- **两种模式共用同一账号**：网页对话与工作模式（`work_mode`）共用一份 Cookie，按请求切换
+- **协议兼容**：OpenAI Chat Completions、Anthropic `/v1/messages`、OpenAI Responses `/v1/responses`
+- **工具调用桥**：把豆包模型输出的工具调用解析为 OpenAI `tool_calls` / Anthropic `tool_use`（提示词协议 + 流式拦截）
+- **图片识图**：自动抓取 / 校验 / 上传豆包 ImageX 并注册附件，支持 `image_url`、Anthropic 图片块、data URI、远程链接
+- **本地执行（CLI）**：把官方 [豆包 CLI](https://www.npmjs.com/package/@bytedance/doubao-cli) 包装成 `/v1/local/*`，让其他 agent 直接调用模型在本机工作区读写文件、执行命令
+- **内置 MCP Server**：`/mcp` 提供 `Bash` / `Read` / `Write` / `List`，可接 IDE 或豆包「个人 Connector」
+- **浏览器多模态**：豆包网页对话（`doubao` / `doubao-pro` / `doubao-think` / `doubao-expert`）与图片 / 视频 / 音乐 / 文件生成
+- **控制台**：账号入池（Cookie 脚本 / cURL / 手机号登录）、号池状态、密钥与网关、模型管理、测试台、多模态、日志、设置
+- **Cookie 保活 & 每日签到**：后台线程自动续期 Cookie，定时调用签到接口并记录结果
 
-# 网页对话（同一个账号、同一份 Cookie，只多一个字段）
-curl -s http://127.0.0.1:8800/v1/pool/chat/completions \
-  -H 'Authorization: Bearer <你的密钥>' -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4-flash","work_mode":false,"messages":[{"role":"user","content":"你好"}]}'
-```
+> 项目只专注豆包：浏览器链路里原本附带的通义千问（Qianwen / QwenClient）代码与模型名已移除；模型清单里的 `qwen-4-max` / `qwen-3.8-*` 是豆包工作模式托管的模型 key，属于豆包号池模型。
 
-Python SDK：
+## 🆕 最近更新
 
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8800/v1/pool", api_key="<你的密钥>")
-resp = client.chat.completions.create(
-    model="deepseek-v4-flash", messages=[{"role": "user", "content": "你好"}],
-    extra_body={"work_mode": False},   # 不传则用配置默认值
-)
-```
+| 功能 | 说明 |
+|---|---|
+| **本地执行 `/v1/local/*`** | 封装本机豆包 CLI（`doubao -p`），无需桌面客户端、无需 MCP 即可真实操作本地文件 / 执行命令；详见 [本地执行](#-本地执行) |
+| **Anthropic / Responses** | `/v1/messages`、`/v1/responses`（别名 `/responses`）流式 / 非流式，支持 thinking 与工具调用 |
+| **工具调用桥** | OpenAI `tools` / Anthropic `tools` → `<doubao_tool_call>` 协议，多轮 `role=tool` 回传 |
+| **图片上传识图** | 四步 ImageX 上传协议（AWS4 签名）+ base64 / URL / Anthropic 图片块 |
+| **模型后缀** | `-nothink` / `-think` / `-low` / `-medium` / `-high` / `-xhigh` / `-max` / `-auto` 映射思考强度 |
+| **标准 `/v1` 归一** | `/v1/models` 返回号池模型清单；`/v1/chat/completions` 对号池模型自动走号池，其余模型交给浏览器链路 |
+| **密钥与网关页** | 控制台「密钥」升级为「密钥与网关」，按 号池 · Work / 豆包网页 Chat / 本地 CLI 切换展示端点与复制按钮 |
+| **新目录结构** | 重构为 `doubao2api/` 包（`core/` `gateway/` `browser/`）+ `web/`，移除 Qwen 支持 |
 
-## 目录结构
+## 📁 目录结构
 
 ```text
 doubao2api-py/
@@ -74,9 +72,50 @@ doubao2api-py/
 └── requirements.txt
 ```
 
-本项目只专注豆包：已移除浏览器链路里原本附带的通义千问（Qianwen / QwenClient）代码与模型名，`/v1/browser/models` 只返回豆包网页对话档位与豆包生成类占位模型。
+## 🚀 安装与启动
 
-## 两种模式，同一个账号
+```bash
+python3 -m pip install -r requirements.txt
+cp config.example.json config.json      # 按需修改
+python3 main.py -config config.json     # 监听 127.0.0.1:8800
+```
+
+打开 <http://127.0.0.1:8800/> 进入控制台，按以下顺序使用：
+
+1. 「密钥与网关」页生成一个 `sk-...` 密钥；
+2. 「账号」页把豆包账号入池（控制台脚本 / Copy as cURL / 手机号登录）；
+3. 用密钥调用 `/v1`（或 `/v1/pool`、`/v1/local`）端点。
+
+> macOS 上如果 Python 默认 CA 路径缺失（Homebrew Python 常见），`main.py` 会自动回退到 `/etc/ssl/cert.pem`；也可以手动 `export SSL_CERT_FILE=/etc/ssl/cert.pem`。
+
+## ⚡ 快速开始
+
+### 1. 调用号池（OpenAI 兼容）
+
+```bash
+curl -s http://127.0.0.1:8800/v1/chat/completions \
+  -H 'Authorization: Bearer <你的密钥>' -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"你好"}]}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8800/v1", api_key="<你的密钥>")
+resp = client.chat.completions.create(
+    model="deepseek-v4-flash",
+    messages=[{"role": "user", "content": "你好"}],
+    extra_body={"work_mode": False},   # 不传则用 config 默认值
+)
+print(resp.choices[0].message.content)
+```
+
+Base URL 可以填 `http://127.0.0.1:8800/v1` 或 `http://127.0.0.1:8800/v1/pool`：
+
+- `/v1/models` 返回号池模型（20 个，与控制台「模型」页一致）；
+- `/v1/chat/completions` 收到号池模型时自动走号池，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage`。
+
+### 2. 网页对话 vs 工作模式
 
 | 模式 | `work_mode` | 说明 |
 |---|---|---|
@@ -86,11 +125,20 @@ doubao2api-py/
 - `work_mode` 可放在请求顶层，或放在 `metadata.work_mode`；不传时取 `config.json` 的 `work_mode.enabled`。
 - 请求里给的 `work_mode` 优先生效，不需要改配置或重启。
 - 会话按模式隔离（网页对话与工作模式不共用同一个上游会话 ID）。
-- 纯 API 模式下不会下发本地桌面任务参数，并会在首轮附带约束文本，避免模型去调用豆包内置沙箱/本地设备而卡住。
+- 纯 API 模式下不下发本地桌面任务参数，并在首轮附带约束文本，避免模型去调用豆包内置沙箱而卡住。
 
-## 模型清单
+### 3. 账号入池（控制台「账号」页）
 
-`/v1/pool/models` 返回 `models` 中的模型（含 `context_length` / `max_tokens`）。`model_aliases` 把友好名称映射到豆包 `model_item_key`，`model_params` 记录显示名、`item_id`、倍率与上下文窗口。
+1. **Chrome 控制台一行**：在已登录的 `doubao.com` 页面按 F12 → Console，粘贴控制台给出的脚本回车，Cookie 自动进剪贴板，回到控制台粘贴保存（`sessionid` 为 HttpOnly 时控制台读不到，请用下一种）。
+2. **Copy as cURL**：Chrome Network 右键任一 doubao 请求 → Copy → Copy as cURL，粘贴提取（能带上 HttpOnly 的 `sessionid`，最稳）。
+3. **手机号登录**：点「启动 Chrome」→ 在弹窗里完成手机号登录 → 点「检测并抓取」入池。
+4. **本机命令**：`curl -s -X POST http://127.0.0.1:8800/api/accounts/from-browser`（需浏览器后端已登录）。
+
+入池后自动补齐脱敏手机号（如 `151****0098`）与昵称。
+
+## 🤖 模型清单
+
+`GET /v1/models`（同 `/v1/pool/models`）返回 `config.json` 的 `models`（含 `context_length` / `max_tokens`，`/v1/models/{id}` 单个查询）。`model_aliases` 把友好名映射到豆包 `model_item_key`，`model_params` 记录显示名、`item_id`、倍率与上下文窗口。
 
 | 名称 | 显示名 | 倍率 | 上下文 |
 |---|---|---|---|
@@ -117,82 +165,49 @@ doubao2api-py/
 
 模型倍率与上架情况以豆包页面为准，可在 `model_params` 里自行调整。
 
-## 账号入池（控制台「账号」页）
+## 🔌 协议与端点
 
-1. **Chrome 控制台一行**：在已登录的 `doubao.com` 页面按 F12 → Console，粘贴控制台给出的脚本并回车，Cookie 自动进剪贴板，回到控制台粘贴保存（`sessionid` 为 HttpOnly 时控制台读不到，请用下一种）。
-2. **Copy as cURL**：Chrome Network 里右键任一 doubao 请求 → Copy → Copy as cURL，粘贴提取。能带上 HttpOnly 的 `sessionid`，最稳。
-3. **手机号登录**：点「启动 Chrome」→ 在弹出的窗口里选手机号登录并输入验证码（短信由豆包下发，本程序不发短信、不代过验证码）→ 点「检测并抓取」入池。登录态保存在 Chrome profile 中，下次免登。
-4. **本机命令**：`curl -s -X POST http://127.0.0.1:8800/api/accounts/from-browser`（需浏览器后端已登录）。
+控制台「密钥与网关」页按三种模式展示**按当前访问地址实时生成**的端点和复制按钮；切换只改变页面展示预设，实际路由由请求的模型决定：
+号池模型 → 号池；`doubao*` 网页模型 → 浏览器链路；`/v1/local/*` → 本地 CLI。
 
-账号入池后会自动补齐脱敏手机号（如 `151****0098`）与昵称，显示在账号页、号池页和概览页。
+### 号池与协议兼容（需要 `Authorization: Bearer <密钥>` 或 `x-api-key`）
 
-## 浏览器后端（Chrome 9366）
-
-默认连接本机 Chrome 的调试端口 `http://127.0.0.1:9366`，直接复用现有 Chrome，不额外占用一份 Chromium。
-
-| 环境变量 | 默认值 | 说明 |
+| 方法 | 路径 | 说明 |
 |---|---|---|
-| `DOUBAO_CDP_URL` | `http://127.0.0.1:9366` | 要连接的 Chrome 调试地址；可改成别的端口，如 `http://127.0.0.1:9222` |
-| `DOUBAO_CDP_AUTOLAUNCH` | `true` | 端口没开时，自动用本机 Chrome 以 `--remote-debugging-port` 拉起 |
-| `DOUBAO_CHROME_PROFILE` | `~/.doubao_chrome` | 自动拉起 Chrome 时使用的 profile 目录 |
-| `DOUBAO_CHROME_BIN` | 自动探测 | 手动指定 Chrome/Chromium 可执行文件路径 |
-| `DOUBAO_ALLOW_BUNDLED` | `true` | 连不上 Chrome 时是否回退到内置 Chromium；设为 `false` 关闭回退 |
+| GET | `/v1/models`、`/v1/pool/models` | 号池模型列表（含 `context_length` / `max_tokens`）；`/v1/models/{id}` 单个查询 |
+| POST | `/v1/chat/completions`、`/v1/pool/chat/completions` | OpenAI 对话（号池模型自动走号池），支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens` |
+| POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
+| POST | `/v1/responses`、`/responses` | OpenAI Responses API（流式 / 非流式 / 工具调用） |
+| POST/GET | `/mcp` | 内置 MCP Server（JSON-RPC 2.0） |
 
-说明：
+### 本地 CLI
 
-- 连接的是用户自己的 Chrome，断开连接时不会关闭浏览器或标签页。
-- 如果 Chrome 启动参数里没带调试端口，可这样启动：`google-chrome --remote-debugging-port=9366 --user-data-dir=/path/to/profile`（Chrome 136+ 不允许对默认 profile 开调试端口）。
-- 浏览器后端只在「手机号登录 / 扫码 / 多模态」时使用；纯号池对话不依赖浏览器。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/local/status` | CLI 是否可用、版本、工作区、后台服务状态 |
+| GET | `/v1/local/models` | 通过 `doubao model list --json` 获取 CLI 可用模型 |
+| POST | `/v1/local/chat/completions` | OpenAI 兼容对话，支持 `stream`、`model`、`reasoning_effort`、`workspace`、`permission_mode` |
 
-## Cookie 保活
+### 浏览器链路（多模态）
 
-- 默认开启：进程启动约 60 秒后跑第一轮，之后每 6 小时一次（`keepalive.interval`）。
-- 每轮用账号 Cookie 访问额度接口续期会话；上游返回新的 `Set-Cookie` 时自动合并写回 `accounts.json` 并热重建号池。
-- 上游对失效会话返回 HTTP 200 + `code=710012001`，据此判定失效：账号在号池里被标记「停用」并记录原因，不会继续用失效 Cookie 发请求，也不会删除账号。
-- 网络 / 5xx 这类可恢复失败会在 10 分钟后重试，最多 3 次。
-- 控制台「号池 → Cookie 保活」可查看上次结果并手动触发。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/browser/models` | 浏览器链路模型清单（`doubao` / `doubao-pro` / `doubao-think` / `doubao-expert` + `doubao-image` / `doubao-music` / `doubao-video`） |
+| POST | `/v1/chat/completions` | 非号池模型（`doubao` / `doubao-think` 等）走浏览器链路 |
+| POST | `/v1/images/generations`、`/v1/images/upload` | 图片生成与上传 |
+| POST | `/v1/video/generations`、`/v1/audio/generations` | 视频 / 音乐 |
+| POST | `/v1/files`、`/v1/files/download`、`/v1/chat/completions/with-file` | 文件上传与带文件对话 |
+| POST/GET | `/admin/browser/start`、`/admin/browser/stop`、`/admin/browser/status`、`/admin/browser/restart` | 浏览器后端开关与状态 |
 
-```json
-"keepalive": { "enabled": true, "interval": "6h", "warmup": "60s" }
-```
+### 管理接口（`/api/*`，回环或 `admin_token`）
 
-## 签到
+`/api/overview`、`/api/pool`、`/api/accounts`、`/api/keys`、`/api/models/admin`、`/api/quota`、`/api/checkin`、`/api/keepalive`、`/api/logs`、`/api/settings`、`/api/login/browser/*`。
 
-`POST /api/checkin` 或控制台手动触发，开启 `checkin.enabled` 后每天 `checkin.hour` 点自动签到。
+## 🛠 协议增强
 
-说明：网页版登录态（`aid=497858`）调用签到接口可能返回 `710010702`，表示该账号当前没有可用签到活动，属于上游策略而非请求构造问题；此时可在豆包客户端里手动签到。签到记录会保存在控制台「号池 → 签到」卡片中。
+### 思考强度与模型后缀
 
-## 配置说明（config.json）
-
-| 键 | 说明 |
-|---|---|
-| `listen` | 监听地址，默认 `127.0.0.1:8800` |
-| `upstream.query` | 上游查询参数（`pc_version`、`runtime_version` 等），版本过旧可能导致活动/模型被限流，更新即可 |
-| `upstream.user_agent` | 上游 `User-Agent`，需与 `pc_version` 匹配 |
-| `upstream.chat_url` | 上游对话地址，默认 `https://www.doubao.com/chat/completion` |
-| `upstream.timeout_seconds` / `heartbeat_seconds` | 上游超时与 SSE 心跳间隔 |
-| `upstream.flatten_history` | 首轮是否把历史消息拼成一段 |
-| `upstream.a_bogus` / `sign_command` | 需要签名时使用（默认留空） |
-| `work_mode.enabled` | 默认模式：`true` 工作模式 / `false` 网页对话 |
-| `work_mode.bot_id` / `mode_id` / `reasoning_effort` | 工作模式默认参数 |
-| `work_mode.memory_profile` / `total_window_size` | 默认上下文窗口（可被 `model_params` 覆盖） |
-| `models` / `model_aliases` / `model_params` | 模型清单、友好名 → 上游 `model_item_key`、展示信息 |
-| `pool.*` | 限流冷却、过载冷却、会话粘性、大请求预算 |
-| `keepalive.*` | Cookie 保活开关与周期 |
-| `checkin.*` | 签到开关、时间、场景 |
-| `reasoning_mode` | 思考过程输出格式：`reasoning_content`（默认）或 `think_tag`（`<think>...</think>` 内联在正文） |
-| `cors.enabled` / `cors.allow_origins` | `/v1/*` 与 `/responses` 的跨域配置，默认开启且允许 `*` |
-| `mcp.token` / `mcp.allow_public` / `mcp.exec_timeout_seconds` | 内置 MCP Server：未配 token 时仅限本机回环访问；Bash 超时默认 30 秒 |
-| `local_cli.enabled` / `local_cli.bin` | 是否开启本地 CLI 端点；CLI 可执行文件（默认 `doubao`，找不到时自动搜索 nvm 目录） |
-| `local_cli.workspace` | 本地任务的默认工作区（空则回退 `work_mode.workspace`，再回退进程当前目录） |
-| `local_cli.permission_mode` | 传给 CLI 的权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
-| `local_cli.timeout_seconds` | 单次本地任务超时，默认 600 秒 |
-
-## 兼容协议与增强
-
-### 思考强度模型后缀
-
-任意已知模型名后可加后缀，自动映射为豆包思考强度档位（不改配置）：
+任意已知模型名后可加后缀（不改配置），也可直接传请求字段 `reasoning_effort`（`none` / `low` / `medium` / `high` / `max` / `auto`）：
 
 | 后缀 | 效果 |
 |---|---|
@@ -205,7 +220,7 @@ doubao2api-py/
 | `-max` | 强度 7（最高） |
 | `-auto` | 强度 8（自动） |
 
-例如 `deepseek-v4-flash-low`、`kimi-k3-nothink`；也可直接传请求字段 `reasoning_effort`：`none` / `low` / `medium` / `high` / `max` / `auto`。
+例如 `deepseek-v4-flash-low`、`kimi-k3-nothink`。配置 `reasoning_mode` 可选 `reasoning_content`（默认）或 `think_tag`。
 
 ### Anthropic Messages：`POST /v1/messages`
 
@@ -218,7 +233,7 @@ curl -s http://127.0.0.1:8800/v1/messages \
        "system":"你是助手","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-返回 `message_start` / `content_block_start` / `content_block_delta` / `message_delta` / `message_stop` 等事件（流式），`stop_reason` 为 `end_turn` / `max_tokens` / `tool_use`。
+流式返回 `message_start` / `content_block_start` / `content_block_delta` / `message_delta` / `message_stop`，`stop_reason` 为 `end_turn` / `max_tokens` / `tool_use`。
 
 ### OpenAI Responses API：`POST /v1/responses`（别名 `/responses`）
 
@@ -234,14 +249,14 @@ curl -s http://127.0.0.1:8800/v1/responses \
 
 豆包没有原生 function calling，网关采用「提示词协议 + 输出拦截」：
 
-- 请求带 `tools` 时，首轮会在输入前注入 `<available_tools>` 协议说明；
-- 模型按约定的 `<doubao_tool_call>{"name":...,"arguments":{...}}</doubao_tool_call>` 输出，网关解析为 OpenAI `tool_calls`（`finish_reason=tool_calls`）或 Anthropic `tool_use` 块，流式模式下自动过滤标签并零延迟透传普通文本；
-- 把 `role:"tool"` / `tool_result` 的结果回传后，网关会继续与模型多轮对话；
-- 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>` / Anthropic 的 `any` / `tool`。
+- 请求带 `tools` 时，首轮在输入前注入 `<available_tools>` 协议说明；
+- 模型按约定输出 `<doubao_tool_call>{"name":...,"arguments":{...}}</doubao_tool_call>`，网关解析为 OpenAI `tool_calls`（`finish_reason=tool_calls`）或 Anthropic `tool_use` 块；流式模式自动过滤标签、零延迟透传普通文本；
+- 把 `role:"tool"` / `tool_result` 的结果回传后，网关继续与模型多轮对话；
+- 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>`，以及 Anthropic 的 `any` / `tool`。
 
 ### 图片上传与识图
 
-在消息里带图片即可，网关会自动完成「抓取校验 → 上传豆包 ImageX → 注册为资源附件」四步：
+在消息里带图片即可，网关自动完成「抓取校验 → 上传豆包 ImageX → 注册为资源附件」四步（AWS4 签名）：
 
 ```jsonc
 {"model":"deepseek-v4-flash","messages":[{"role":"user","content":[
@@ -254,22 +269,31 @@ curl -s http://127.0.0.1:8800/v1/responses \
 - 单次最多 10 张、单张不超过 15MB，仅支持 PNG / JPEG / GIF / WebP；
 - 远程链接会校验解析 IP，禁止访问本机 / 内网地址。
 
-### 内置 MCP Server：`POST /mcp`
+### 内置 MCP Server：`/mcp`
 
-JSON-RPC 2.0（Streamable HTTP）端点，提供 `Bash` / `Read` / `Write` / `List` 四个工具，路径限定在 `work_mode.workspace`（未配置时用临时目录 `doubao-mcp-workspace`）内执行，Bash 有超时控制。
+JSON-RPC 2.0（Streamable HTTP）端点，提供 `Bash` / `Read` / `Write` / `List` 四个工具，根目录为 `work_mode.workspace`（未配置时用临时目录 `doubao-mcp-workspace`），Bash 有超时控制。
 
-- 鉴权：配置 `mcp.token`（或环境变量 `DOUBAO2API_MCP_TOKEN`）后需携带 `Authorization: Bearer <token>`、`x-api-key` 或 `?token=`；未配置 token 时仅允许本机回环访问（除非显式 `mcp.allow_public=true`）。
+- 鉴权：配置 `mcp.token`（或 `DOUBAO2API_MCP_TOKEN`）后需携带 `Authorization: Bearer <token>`、`x-api-key` 或 `?token=`；未配 token 时仅允许本机回环访问（`mcp.allow_public=true` 可放开，**不建议**）。
 - 支持方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`。
+- ⚠️ `Bash` 继承网关进程权限、不隔离文件系统；`Read/Write/List` 路径校验不解析符号链接，请勿将 `/mcp` 暴露到公网。
 
-### 本地执行（豆包 CLI 封装）：`/v1/local/*`
+### CORS
 
-前提：本机安装并登录豆包 CLI（`npm install -g @bytedance/doubao-cli`，`doubao login`），网关通过 subprocess 调 `doubao -p ... --output-format stream-json` 完成本地任务：
+默认对 `/v1/*` 与 `/responses` 开启：自动处理 `OPTIONS` 预检（`204`）、回显允许的 `Origin`，允许 `Authorization` / `Content-Type` / `x-api-key` / `anthropic-version` 等请求头。可用 `cors.enabled=false` 关闭，或 `cors.allow_origins` 限定来源。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/v1/local/status` | CLI 是否可用、版本、工作区、后台服务状态（需 API Key） |
-| GET | `/v1/local/models` | 通过 `doubao model list --json` 获取 CLI 可用模型列表 |
-| POST | `/v1/local/chat/completions` | OpenAI 兼容对话，支持 `stream`、`model`、`reasoning_effort`、`workspace`、`permission_mode` |
+## 💻 本地执行
+
+把本机已登录的官方豆包 CLI 包装成 OpenAI 兼容端点，让其他 agent / IDE 通过本网关直接调用模型在本机工作区做事（读写文件、执行命令）。
+
+**前提**：本机安装并登录豆包 CLI：
+
+```bash
+npm install -g @bytedance/doubao-cli
+doubao login                 # 扫码登录；登录态保存在 ~/Library/Application Support/doubao_cli
+doubao auth status --verify
+```
+
+**调用**：
 
 ```bash
 # 非流式：在 /path/to/project 下让本地 agent 干活
@@ -279,84 +303,129 @@ curl -s http://127.0.0.1:8800/v1/local/chat/completions \
        "messages":[{"role":"user","content":"列出当前目录文件并总结项目结构"}]}'
 ```
 
-- `model` 沿用我们的模型名/别名（`deepseek-v4-flash` 等，自动映射成 CLI 的模型 ID），支持 `-low`/`-high`/`-nothink` 等后缀映射到 `--effort`；
-- `workspace` 缺省取 `local_cli.workspace`；该端点会修改本机文件/执行命令，**请像保护管理接口一样保护 API Key**；
-- 非流式响应除标准字段外还带 `local_cli`（`session_id`、`workspace`、`tool_calls` 工具调用记录与结果摘要）；
-- 若要在 `Chat` 客户端里直接转发到本地执行，可把 OpenAI Base URL 指向 `http://127.0.0.1:8800/v1/local`。
+```python
+from openai import OpenAI
 
-#### 之前没实现的能力，是怎么用 CLI 补上的
+client = OpenAI(base_url="http://127.0.0.1:8800/v1/local", api_key="<你的密钥>")
+r = client.chat.completions.create(
+    model="deepseek-v4-flash",
+    messages=[{"role": "user", "content": "在当前目录建个 hello.txt 内容 hi"}],
+    extra_body={"workspace": "/path/to/project"},
+)
+```
 
-**之前卡在哪**
+**参数映射（`doubao2api/gateway/local_cli.py`）**：
 
-- 豆包工作模式有两种运行时：**云电脑**（`agent_task_param.runtime_type=1`，模型在服务端 Linux 沙箱里闭环执行，工具过程对调用方不可见）和 **本地电脑**（`runtime_type=2`，模型只做规划，真正的执行要由已登录的「本地执行端」完成：服务端通过 `tool_local` 队列下发 `cmd_call`，客户端执行 Bash / Read / `local.workspace.apply` 等后再 `upload_tool_call_result` + `msg/complete` 回传）。
-- 我们的网关之前只拿 Cookie 直调 `/chat/completion`，没有本地执行端：带 `runtime_type=2` 时模型决定调用工具后只会下发 `block_type=10019` 的工具块并**挂起等待结果**，不会输出 OpenAI `tool_calls`，更不会读写本机文件；上游的 `agent_bridge` 也只跑通了 `local.workspace.apply`，Bash/Read 等工具未被模型自动选中。
-- 浏览器的「工作 · 本地电脑」选项依赖 `all_devices_v2` 里一台 `is_online=true` 的已登录设备（桌面客户端），离线时点选只会弹出下载客户端的提示。
-
-**CLI 怎么补齐的**
-
-- 官方豆包 CLI（`npm install -g @bytedance/doubao-cli`，`doubao login` 扫码登录，登录态存于 `~/Library/Application Support/doubao_cli`）**自带完整的本地 agent 循环和工具集**（Bash / Read / Write 等）：`doubao -p "<任务>" -C <工作区>` 会在本机真实读写文件、执行命令，并用 `--output-format stream-json` 输出事件流。
-- 网关新增 `local_cli.py` 与 `POST /v1/local/chat/completions`，按请求拼参数调用 CLI：
-  - `model` → CLI 模型 ID（`--model`，沿用我们的别名表映射）；
-  - 模型后缀 / `reasoning_effort`（`low/medium/high/xhigh/max/none`）→ `--effort`；
-  - `workspace`（请求字段，缺省 `local_cli.workspace` → `work_mode.workspace` → 网关当前目录）→ `-C`；
-  - `permission_mode` → `--permission-mode`（默认 `always_allow`）；固定 `--output-format stream-json`。
-- 输出事件映射（`local_cli.py`）：
-  - `stream_event` 的 `content_block_delta.text_delta` → OpenAI 流式 `delta.content`；`thinking_delta` → `delta.reasoning_content`；
-  - `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式对外只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
-  - `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
-- 实测：CLI 直接调用可在工作区创建文件并返回 `tool_calls`；网关 `/v1/local/chat/completions` 的流式、非流式都能在 `/tmp/doubao_cli_test` 下落盘文件并返回文本，`deepseek-v4-flash-low` 后缀也正确映射为 CLI 思考强度。
-
-**额外收获：CLI 还能让本机显示为在线「本地电脑」**
-
-- `doubao --service-start` 后，`/alice/dispatch/all_devices_v2` 中会新增一台在线设备：`app_id=1072024`、`device_id` 等于 `doubao auth status` 打印的设备 ID、`pc_version=2.41.1`、`is_online=true`，供网页 / 手机发起本地任务使用。
-- `/v1/local/*` 不依赖这个常驻服务（每次请求现拉 `doubao -p`、用 CLI 保存的登录态），`doubao --service-stop` 后端点照常可用，只是本机不再出现在在线设备列表。
-- 本地执行改由 CLI 承担后，不再需要 Electron 桌面客户端（`DoubaoWork.app`，约 2.1G）和它内置的 Chromium；MCP Server 仍然保留（供豆包 Connector / IDE 客户端使用）。
-
-### CORS
-
-默认对 `/v1/*` 和 `/responses` 开启跨域：自动处理 `OPTIONS` 预检（`204`）、回显允许的 `Origin`、允许 `Authorization` / `Content-Type` / `x-api-key` / `anthropic-version` 等请求头。可通过 `cors.enabled=false` 关闭，或用 `cors.allow_origins` 限定来源。
-
-## 接口一览
-
-号池对话（需要 `Authorization: Bearer <密钥>` 或 `x-api-key`）：
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/v1/pool/models`（标准 `/v1/models` 同） | 模型列表（含 `context_length`，即控制台「模型」页里的模型；`/v1/models/{id}` 单个查询） |
-| GET | `/v1/browser/models` | 浏览器链路的模型清单（`doubao*` 网页对话档位 / `doubao-image/music/video` 生成占位） |
-| POST | `/v1/pool/chat/completions`（标准 `/v1/chat/completions` 对号池模型同） | OpenAI 对话，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage` |
-| POST | `/v1/messages` | Anthropic Messages 兼容（流式 / 非流式 / thinking / tool_use） |
-| POST | `/v1/responses`（别名 `/responses`） | OpenAI Responses API（流式 / 非流式 / 工具调用） |
-| POST/GET | `/mcp` | 内置 MCP Server（JSON-RPC 2.0） |
-| GET | `/v1/local/status` / `/v1/local/models` | 本地 CLI 状态 / 模型列表 |
-| POST | `/v1/local/chat/completions` | 把本机 doubao CLI 包装成 OpenAI 对话（本地工作区执行任务） |
-
-浏览器多模态反代（见控制台「多模态」页）：
-
-| 路径 | 说明 |
+| 网关字段 | CLI 参数 |
 |---|---|
-| `/v1/chat/completions` | 请求模型属于号池（`config.json` 的 `models`）时转号池；其余浏览器网页模型（`doubao` / `doubao-think` 等）走浏览器链路 |
-| `/v1/images/generations` `/v1/images/upload` | 图片生成与上传 |
-| `/v1/video/generations` `/v1/audio/generations` | 视频 / 音乐 |
-| `/v1/files` `/v1/files/download` `/v1/chat/completions/with-file` | 文件上传与带文件对话 |
-| `/admin/browser/*` | 浏览器后端启动、停止、状态 |
+| `model`（沿用我们的模型名/别名，自动映射为 CLI 模型 ID） | `--model` |
+| 模型后缀 / `reasoning_effort`（`none/low/medium/high/xhigh/max`） | `--effort` |
+| `workspace`（请求字段 → `local_cli.workspace` → `work_mode.workspace` → 网关当前目录） | `-C` |
+| `permission_mode`（默认 `always_allow`） | `--permission-mode` |
+| （固定） | `--output-format stream-json` |
 
-管理接口（`/api/*`，回环或管理令牌）：`/api/overview`、`/api/pool`、`/api/accounts`、`/api/keys`、`/api/models`、`/api/quota`、`/api/checkin`、`/api/keepalive`、`/api/logs`、`/api/settings`、`/api/login/browser/*`。
+**输出事件映射**：
 
-## 控制台
+- `stream_event` 的 `content_block_delta.text_delta` → 流式 `delta.content`；`thinking_delta` → `delta.reasoning_content`；
+- `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
+- `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
 
-- **概览**：今日请求 / 消耗 / 延迟、额度、号池状态、两种模式说明与当前默认模式
-- **账号**：手机号登录、Cookie 导入（脚本 / cURL / 本机命令）、已配置账号（含脱敏手机号）
-- **号池**：调度状态、每日签到、Cookie 保活
-- **密钥与网关**：生成 / 启停 / 删除密钥，按模式（号池 · Work / 豆包网页 Chat（浏览器）/ 本地 CLI）切换展示当前 origin 下的请求端点与复制按钮
-- **模型**：模型映射与逐个连通性测试
-- **测试台**：流式对话，可切模型、思考强度、模式（跟随配置 / 工作模式 / 网页对话）
-- **多模态**：图片 / 视频 / 音乐 / 文件、浏览器开关
-- **日志**：最近请求
-- **设置**：运行时配置
+**为什么用 CLI 补齐了之前没实现的能力**：
 
-## 注意事项
+- 豆包工作模式有两种运行时：**云电脑**（`agent_task_param.runtime_type=1`，模型在服务端 Linux 沙箱里闭环执行，工具过程对调用方不可见）和 **本地电脑**（`runtime_type=2`，模型只规划，真正执行要由已登录的「本地执行端」完成：服务端通过 `tool_local` 队列下发 `cmd_call`，客户端执行后再 `upload_tool_call_result` + `msg/complete` 回传）。
+- 网关以前只拿 Cookie 直调 `/chat/completion`，没有本地执行端：带 `runtime_type=2` 时模型决定调工具后只会下发 `block_type=10019` 工具块并**挂起等待结果**，不会输出 OpenAI `tool_calls`，也不会改本机文件；浏览器的「工作 · 本地电脑」选项还依赖一台 `is_online=true` 的桌面客户端设备。
+- 官方豆包 CLI **自带完整的本地 agent 循环和工具集**（Bash / Read / Write 等），`doubao -p "<任务>" -C <工作区>` 会在本机真实读写文件、执行命令并输出 `stream-json`，登录态持久化在磁盘——网关用 `subprocess` 包装它，就同时实现了「真本地执行 + 工具调用记录」，且不再需要 2.1G 的 `DoubaoWork.app`。
+- CLI 的 `doubao --service-start` 还能让本机在 `/alice/dispatch/all_devices_v2` 里显示为在线设备（`app_id=1072024`，`is_online=true`）；不过 `/v1/local/*` 不依赖这个常驻服务（每次请求现拉 `doubao -p`），`--service-stop` 后端点照常可用，只是本机不再出现在在线设备列表。
+
+> ⚠️ `/v1/local/*` 会真实修改本机文件 / 执行命令（默认 `permission_mode=always_allow`），请像保护管理接口一样保护 API Key，不要暴露到公网。
+
+## 🌐 浏览器链路
+
+控制台「多模态」页对应的浏览器网页反代（`doubao2api/browser/`，默认**不自动启动**，在控制台手动开启；设置 `DOUBAO_AUTO_START_BROWSER=true` 可随进程启动）：
+
+- 支持豆包网页对话档位：`doubao`、`doubao-pro`、`doubao-think`、`doubao-expert`；
+- 图片 / 视频 / 音乐生成占位模型：`doubao-image`、`doubao-music`、`doubao-video`（`GET /v1/browser/models`，共 7 个）；
+- 相关接口：`/v1/chat/completions`（非号池模型）、`/v1/images/generations`、`/v1/images/upload`、`/v1/video/generations`、`/v1/audio/generations`、`/v1/files` 等；
+- 浏览器后端默认复用本机 Chrome 调试端口 `http://127.0.0.1:9366`。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DOUBAO_CDP_URL` | `http://127.0.0.1:9366` | 要连接的 Chrome 调试地址，可改端口如 `http://127.0.0.1:9222` |
+| `DOUBAO_CDP_AUTOLAUNCH` | `true` | 端口没开时自动用本机 Chrome 拉起 |
+| `DOUBAO_CHROME_PROFILE` | `~/.doubao_chrome` | 自动拉起 Chrome 时使用的 profile |
+| `DOUBAO_CHROME_BIN` | 自动探测 | 手动指定 Chrome/Chromium 可执行文件 |
+| `DOUBAO_ALLOW_BUNDLED` | `true` | 连不上 Chrome 时是否回退内置 Chromium |
+| `DOUBAO_AUTO_START_BROWSER` | `false` | 进程启动时是否自动启动浏览器后端 |
+
+说明：连接的是用户自己的 Chrome，断开不会关闭浏览器或标签页；Chrome 136+ 不允许对默认 profile 开调试端口，需带 `--user-data-dir`。纯号池对话、Anthropic / Responses、MCP、本地 CLI 都不依赖浏览器。
+
+## 📊 配置说明
+
+`config.json`（模板见 `config.example.json`，运行时数据文件不入库）的主要配置项：
+
+| 键 | 说明 |
+|---|---|
+| `listen` | 监听地址，默认 `127.0.0.1:8800` |
+| `admin_token` | 管理接口令牌（非回环访问 `/api/*` 时需要） |
+| `upstream.query` | 上游查询参数（`pc_version`、`runtime_version` 等），版本过旧可能导致活动/模型被限流 |
+| `upstream.user_agent` | 上游 `User-Agent`，需与 `pc_version` 匹配 |
+| `upstream.chat_url` | 上游对话地址，默认 `https://www.doubao.com/chat/completion` |
+| `upstream.timeout_seconds` / `heartbeat_seconds` | 上游超时与 SSE 心跳间隔 |
+| `upstream.flatten_history` | 首轮是否把历史消息压平拼接 |
+| `upstream.a_bogus` / `sign_command` | 需要签名时使用（默认留空） |
+| `work_mode.enabled` | 默认模式：`true` 工作模式 / `false` 网页对话 |
+| `work_mode.bot_id` / `mode_id` / `reasoning_effort` | 工作模式默认参数 |
+| `work_mode.memory_profile` / `total_window_size` / `workspace` | 默认上下文窗口与工作区（可被 `model_params` 覆盖） |
+| `models` / `model_aliases` / `model_params` | 模型清单、友好名 → 上游 `model_item_key`、展示信息 |
+| `pool.*` | 限流冷却、过载冷却、会话粘性、大请求预算 |
+| `keepalive.*` | Cookie 保活开关与周期（`enabled` / `interval` / `warmup`） |
+| `checkin.*` | 签到开关、时间、场景（`enabled` / `hour` / `scene`） |
+| `reasoning_mode` | 思考过程输出：`reasoning_content`（默认）或 `think_tag`（`<think>...</think>` 内联正文） |
+| `cors.enabled` / `cors.allow_origins` | `/v1/*` 与 `/responses` 跨域配置，默认开启且允许 `*` |
+| `mcp.token` / `mcp.allow_public` / `mcp.exec_timeout_seconds` | 内置 MCP Server：未配 token 仅本机回环；Bash 超时默认 30 秒 |
+| `local_cli.enabled` / `local_cli.bin` | 是否开启本地 CLI 端点；CLI 可执行文件（默认 `doubao`，找不到自动搜索 nvm 目录） |
+| `local_cli.workspace` | 本地任务默认工作区（空则回退 `work_mode.workspace`，再回退进程当前目录） |
+| `local_cli.permission_mode` | CLI 权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
+| `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 600 秒）与附加 CLI 参数 |
+
+## 🖥 控制台
+
+| 页面 | 说明 |
+|---|---|
+| **概览** | 今日请求 / 消耗 / 延迟、额度、号池状态、两种模式说明与当前默认模式 |
+| **账号** | 手机号登录、Cookie 导入（脚本 / cURL / 本机命令）、已配置账号（含脱敏手机号） |
+| **号池** | 调度状态、每日签到、Cookie 保活 |
+| **密钥与网关** | 创建 / 复制 / 删除密钥；按模式（号池 · Work / 豆包网页 Chat（浏览器）/ 本地 CLI）切换展示当前 origin 下的端点与复制按钮 |
+| **模型** | 模型映射与逐个连通性测试 |
+| **测试台** | 流式对话，可切模型、思考强度、模式（跟随配置 / 工作模式 / 网页对话） |
+| **多模态** | 图片 / 视频 / 音乐 / 文件、浏览器开关 |
+| **日志** | 最近请求 |
+| **设置** | 运行时配置 |
+
+## 🔄 Cookie 保活与每日签到
+
+**Cookie 保活**（默认开启：`keepalive.enabled=true`）：
+
+- 进程启动约 60 秒后跑第一轮，之后每 6 小时一次（`keepalive.interval`）；
+- 用账号 Cookie 访问额度接口续期会话；上游返回新 `Set-Cookie` 时自动合并写回 `accounts.json` 并热重建号池；
+- 上游对失效会话返回 HTTP 200 + `code=710012001`，据此判定失效：账号在号池里被标记「停用」并记录原因，不会继续用失效 Cookie 发请求，也不会删除账号；
+- 网络 / 5xx 这类可恢复失败会在 10 分钟后重试，最多 3 次；
+- 控制台「号池 → Cookie 保活」可查看上次结果并手动触发；`POST /api/keepalive` 可手工执行一轮。
+
+```json
+"keepalive": { "enabled": true, "interval": "6h", "warmup": "60s" }
+```
+
+**每日签到**：
+
+- `POST /api/checkin` 或控制台手动触发；开启 `checkin.enabled` 后每天 `checkin.hour`（默认 9）点自动签到；
+- 网页版登录态（`aid=497858`）调用签到接口上游会返回 `710010702`，与上游实现保持一致：直接跳过并提示「网页版 Cookie 不支持接口自动签到」，不会真的领到积分——需在豆包客户端里手动签到；
+- 签到结果保存在控制台「号池 → 签到」卡片（内存记录，进程重启后清空）。
+
+## ⚠️ 注意事项
 
 - 控制台、`/api/*`、`/admin/*` 接口等同账号控制权，请只监听 `127.0.0.1`，不要直接暴露到公网；`listen` 改成 `0.0.0.0` 时请自行加反向代理鉴权。
-- `config.json`、`accounts.json`、`keys.json` 含 Cookie/密钥，已在 `.gitignore` 中忽略，请勿提交。
+- `config.json`、`accounts.json`、`keys.json` 含 Cookie / 密钥，已在 `.gitignore` 排除，请勿提交。
 - Cookie 过期后号池会将其停用；在控制台重新登录并「检测并抓取」即可恢复。
+- `/mcp` 与 `/v1/local/*` 具备本地命令执行 / 文件读写能力，请保护 API Key / `mcp.token`，不要公网裸奔。
+- 本项目仅用于协议学习与技术研究，账号与额度风险自负。
