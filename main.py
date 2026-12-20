@@ -15,7 +15,13 @@ def parse_listen(s):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="doubao2api bridge（号池 + 多模态）")
+    # macOS 上部分 Python（如 Homebrew）默认 CA 包路径缺失，会导致所有 HTTPS 校验失败；
+    # 未显式指定 SSL_CERT_FILE 时回退到系统 CA 包。
+    if (not os.environ.get("SSL_CERT_FILE") and sys.platform == "darwin"
+            and os.path.exists("/etc/ssl/cert.pem")):
+        os.environ["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
+
+    ap = argparse.ArgumentParser(description="doubao2api bridge（号池 + 浏览器多模态后端）")
     ap.add_argument("-config", default="config.json", help="号池配置文件路径")
     ap.add_argument("--host", default=None, help="监听地址（覆盖 config.listen）")
     ap.add_argument("--port", type=int, default=None, help="监听端口（覆盖 config.listen）")
