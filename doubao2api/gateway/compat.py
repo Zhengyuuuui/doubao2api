@@ -271,8 +271,17 @@ def repair_tool_json(s):
             i += 1
             continue
         if ch == '"':
-            in_str = False
-            out.append(ch)
+            # 判断这是真闭合引号还是模型漏转义的内嵌引号：
+            # 后面（跳过空白）紧跟 JSON 分隔符或结尾才算真闭合，否则转义为 \"
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            nxt = s[j] if j < n else ""
+            if nxt in ("", ",", "}", "]", ":"):
+                in_str = False
+                out.append(ch)
+            else:
+                out.append('\\"')
             i += 1
             continue
         if ch == "\\":
@@ -563,6 +572,16 @@ class ToolStreamFilter:
                 calls = self._parse_call_json(cand)
                 if calls:
                     return calls
+            # 标签内混入了说明文字（可能自带 { }）：从每个 { 起点尝试解析
+            for idx in [i for i, ch in enumerate(base) if ch == "{"][:20]:
+                sub = base[idx:]
+                calls = self._parse_call_json(sub)
+                if calls:
+                    return calls
+                for cand in _json_completion_candidates(sub):
+                    calls = self._parse_call_json(cand)
+                    if calls:
+                        return calls
             calls = self._parse_concat(base)
             if calls:
                 return calls
