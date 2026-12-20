@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from ..util import new_uuid, short_hash, logf
+from ..util import json_dumps_safe, new_uuid, short_hash, logf
 
 TOOL_CALL_OPEN_TAG = "<doubao_tool_call>"
 TOOL_CALL_CLOSE_TAG = "</doubao_tool_call>"
@@ -450,17 +450,17 @@ def _normalize_args(raw):
         try:
             obj = json.loads(s)
             if isinstance(obj, dict):
-                return json.dumps(obj, ensure_ascii=False)
+                return json_dumps_safe(obj)
         except Exception:
             try:
                 obj = json.loads(repair_tool_json(s))
                 if isinstance(obj, dict):
-                    return json.dumps(obj, ensure_ascii=False)
+                    return json_dumps_safe(obj)
             except Exception:
                 pass
         return "{}"
     if isinstance(raw, (dict, list)):
-        return json.dumps(raw, ensure_ascii=False)
+        return json_dumps_safe(raw)
     return "{}"
 
 
@@ -533,14 +533,27 @@ class ToolStreamFilter:
                 obj, end = dec.raw_decode(s, idx)
             except Exception:
                 break
+            if end <= idx:
+                break
             if isinstance(obj, dict):
-                c = self._normalize_call(obj)
+                try:
+                    c = self._normalize_call(obj)
+                except Exception:
+                    c = None
                 if c:
                     out.append(c)
             idx = end
         return out
 
     def _parse_payload(self, raw):
+        try:
+            return self._parse_payload_unsafe(raw)
+        except Exception:
+            # 工具调用解析绝不能把异常抛到流式输出层（否则会掐断整个 SSE 连接）；
+            # 解析失败时按普通文本回退即可。
+            return []
+
+    def _parse_payload_unsafe(self, raw):
         s = raw.strip()
         if s.startswith("```"):
             nl = s.find("\n")
@@ -862,7 +875,7 @@ def anthropic_error(status, msg):
 
 
 def _anthropic_event(event, data):
-    return "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
+    return "event: %s\ndata: %s\n\n" % (event, json_dumps_safe(data))
 
 
 def _pump_into_queue(resp, sink):
@@ -1378,7 +1391,7 @@ def build_response_object(resp_id, model, status, created_at, reason_id="", reas
 
 
 def _responses_event(event, data):
-    return "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
+    return "event: %s\ndata: %s\n\n" % (event, json_dumps_safe(data))
 
 
 def responses_whole_response(srv, req, raw, key_id):

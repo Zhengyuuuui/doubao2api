@@ -269,7 +269,7 @@ def stream_chat(cfg, srv, req, key_id):
 
     try:
         proc = subprocess.Popen(info["cmd"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, bufsize=1, cwd=info["workspace"], env=info["env"])
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=info["workspace"], env=info["env"])
     except Exception as e:
         yield _sse_error("启动 doubao CLI 失败: %s" % e)
         yield "data: [DONE]\n\n"
@@ -391,8 +391,8 @@ def chat_whole(cfg, srv, req, key_id):
     display_model = info["display_model"]
     timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
     try:
-        p = subprocess.run(info["cmd"], capture_output=True, text=True,
-                           timeout=timeout, cwd=info["workspace"], env=info["env"])
+        p = subprocess.run(info["cmd"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, cwd=info["workspace"], env=info["env"])
     except subprocess.TimeoutExpired:
         return None, "本地任务超时（%ds）" % int(timeout)
     except Exception as e:

@@ -21,7 +21,7 @@ from ..gateway.compat import (SYSTEM_FINGERPRINT, ToolStreamFilter, estimate_tok
 from .doubao import AccumSink, QueueSink, build_body, conversation_key, msg_text, pump
 from . import vision
 from .pool import Pool
-from ..util import (atoi_safe, format_reward, local_midnight_epoch, logf, mask_key,
+from ..util import (atoi_safe, format_reward, json_dumps_safe, local_midnight_epoch, logf, mask_key,
                   new_uuid, num_of, parse_retry_after, random_hex, run_sign,
                   short_hash, truncate)
 
@@ -34,11 +34,11 @@ def _chunk_sse(id_, created, delta, finish, model=""):
     if model:
         chunk["model"] = model
         chunk["system_fingerprint"] = SYSTEM_FINGERPRINT
-    return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+    return "data: " + json_dumps_safe(chunk) + "\n\n"
 
 
 def _error_sse(msg):
-    return "data: " + json.dumps({"error": {"message": msg}}, ensure_ascii=False) + "\n\n"
+    return "data: " + json_dumps_safe({"error": {"message": msg}}) + "\n\n"
 
 
 def _collect_quota(v, out):
@@ -716,9 +716,8 @@ class Server:
         full_text = "".join(emitted_text)
         reason_str = "".join(emitted_reason)
         if not saw_finish:
-            err_chunk = json.dumps({"error": {"message": "上游流未收到结束事件即关闭 (unexpected EOF)",
-                                              "type": "api_error", "code": "upstream_stream_error"}},
-                                   ensure_ascii=False)
+            err_chunk = json_dumps_safe({"error": {"message": "上游流未收到结束事件即关闭 (unexpected EOF)",
+                                                    "type": "api_error", "code": "upstream_stream_error"}})
             yield "data: " + err_chunk + "\n\n"
             yield "data: [DONE]\n\n"
             return
@@ -740,7 +739,7 @@ class Server:
                            "model": display_model, "choices": [],
                            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": comp_tok,
                                      "total_tokens": prompt_tokens + comp_tok}}
-            yield "data: " + json.dumps(usage_chunk, ensure_ascii=False) + "\n\n"
+            yield "data: " + json_dumps_safe(usage_chunk) + "\n\n"
         yield "data: [DONE]\n\n"
         latency = int((time.time() - started) * 1000)
         self._log("ok acct=%s model=%s stream=true finish=%s latency=%dms chars=%d",

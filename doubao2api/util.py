@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """通用工具函数。"""
 import hashlib
+import json
 import re
 import secrets
 import subprocess
@@ -8,6 +9,39 @@ import sys
 import time
 import uuid
 
+
+
+def _sanitize_str(s):
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "replace").decode("utf-8")
+
+
+def sanitize_unicode(obj):
+    """把字符串里无法 UTF-8 编码的孤立代理字符替换掉，避免 JSON 序列化 / 流式编码中断。"""
+    if isinstance(obj, str):
+        return _sanitize_str(obj)
+    if isinstance(obj, dict):
+        return {(_sanitize_str(k) if isinstance(k, str) else k): sanitize_unicode(v)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_unicode(x) for x in obj]
+    return obj
+
+
+def json_dumps_safe(obj):
+    """ensure_ascii=False 的 json.dumps，遇到孤立代理字符自动清洗，绝不抛编码异常。"""
+    try:
+        s = json.dumps(obj, ensure_ascii=False)
+        s.encode("utf-8")
+        return s
+    except Exception:
+        try:
+            return json.dumps(sanitize_unicode(obj), ensure_ascii=False)
+        except Exception:
+            return json.dumps({"error": {"message": "serialization error"}})
 
 def logf(fmt, *args):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), fmt % args), file=sys.stderr, flush=True)
