@@ -351,6 +351,86 @@ def _balance_trailing_braces(s):
     return s
 
 
+def _find_last_top_comma(s):
+    """返回最外层/任意对象内、不在字符串里的最后一个逗号位置；没有返回 -1。"""
+    in_str = False
+    esc = False
+    last = -1
+    depth = 0
+    for i, ch in enumerate(s):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth > 0:
+            last = i
+    return last
+
+
+def _close_truncated_json(s):
+    """把被模型截断的 JSON 尽量补全：补未闭合字符串、删尾随逗号、按栈补右括号。"""
+    if not s:
+        return s
+    in_str = False
+    esc = False
+    stack = []
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack and stack[-1] == ch:
+                stack.pop()
+    out = s.rstrip()
+    if in_str:
+        if out.endswith("\\"):
+            out = out[:-1]
+        out += '"'
+    out = out.rstrip()
+    if out.endswith(","):
+        out = out[:-1].rstrip()
+    if out.endswith(":"):
+        out += " null"
+    out += "".join(reversed(stack))
+    return out
+
+
+def _json_completion_candidates(base):
+    """生成若干「把截断 JSON 修成可解析」的候选串：先补全，再逐步回退到上一个逗号成员。"""
+    seen = set()
+    cur = base
+    for _ in range(12):
+        cand = _close_truncated_json(cur)
+        if cand and cand not in seen:
+            seen.add(cand)
+            yield cand
+        idx = _find_last_top_comma(cur)
+        if idx < 0:
+            break
+        cur = cur[:idx].rstrip()
+        if not cur:
+            break
+
+
 def _normalize_args(raw):
     if raw is None:
         return "{}"
@@ -462,24 +542,31 @@ class ToolStreamFilter:
                 s = s[:-3].strip()
         if not s:
             return []
-        calls = self._parse_call_json(s)
-        if calls:
-            return calls
         repaired = repair_tool_json(s)
-        calls = self._parse_call_json(repaired)
-        if calls:
-            return calls
-        sub = _extract_json_envelope(repaired)
-        if sub and sub != repaired:
-            calls = self._parse_call_json(sub)
+        bases = [repaired] if repaired == s else [repaired, s]
+        for base in bases:
+            calls = self._parse_call_json(base)
             if calls:
                 return calls
-        balanced = _balance_trailing_braces(repaired)
-        if balanced != repaired:
-            calls = self._parse_call_json(balanced)
+            env = _extract_json_envelope(base)
+            if env and env != base:
+                calls = self._parse_call_json(env)
+                if calls:
+                    return calls
+            balanced = _balance_trailing_braces(base)
+            if balanced != base:
+                calls = self._parse_call_json(balanced)
+                if calls:
+                    return calls
+            # 截断的 JSON（字符串未闭合 / 括号未闭合 / 成员不完整）
+            for cand in _json_completion_candidates(base):
+                calls = self._parse_call_json(cand)
+                if calls:
+                    return calls
+            calls = self._parse_concat(base)
             if calls:
                 return calls
-        return self._parse_concat(s) or self._parse_concat(repaired)
+        return []
 
     def feed(self, chunk):
         if not chunk:

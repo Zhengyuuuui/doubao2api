@@ -253,6 +253,7 @@ curl -s http://127.0.0.1:8800/v1/responses \
 - 模型按约定输出 `<doubao_tool_call>{"name":...,"arguments":{...}}</doubao_tool_call>`，网关解析为 OpenAI `tool_calls`（`finish_reason=tool_calls`）或 Anthropic `tool_use` 块；流式模式自动过滤标签、零延迟透传普通文本；
 - 把 `role:"tool"` / `tool_result` 的结果回传后，网关继续与模型多轮对话；
 - 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>`，以及 Anthropic 的 `any` / `tool`。
+- JSON 容错：未转义换行、非法反斜杠转义（如 `\s` / `\d`）、尾随逗号、被截断的 JSON（未闭合字符串 / 括号不配对）都会自动修复补全再解析，避免工具调用被丢弃或标签泄漏到正文。
 
 ### 图片上传与识图
 
