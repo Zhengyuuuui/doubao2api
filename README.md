@@ -2,12 +2,6 @@
 
 > 豆包工作模式 / 网页协议网关 — 多账号号池、OpenAI / Anthropic / Responses 协议兼容、工具调用桥、图片识图、内置 MCP Server、豆包 CLI 本地执行，单进程自带管理控制台。
 
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![OpenAI](https://img.shields.io/badge/OpenAI-Chat%20Completions-412991?logo=openai&logoColor=white)](#-协议与端点)
-[![Anthropic](https://img.shields.io/badge/Anthropic-Messages-D97757)](#-协议增强)
-[![MCP](https://img.shields.io/badge/MCP-内置%20JSON--RPC%202.0-6366f1)](#-内置-mcp-server)
-
 > **目录**：[项目简介](#-项目简介) · [最近更新](#-最近更新) · [目录结构](#-目录结构) · [快速开始](#-快速开始) · [模型清单](#-模型清单) · [协议与端点](#-协议与端点) · [协议增强](#-协议与增强) · [本地执行](#-本地执行) · [浏览器链路](#-浏览器链路) · [配置说明](#-配置说明) · [控制台](#-控制台) · [保活与签到](#-cookie-保活与每日签到) · [注意事项](#-注意事项)
 
 ## 🧭 项目简介
@@ -254,6 +248,7 @@ curl -s http://127.0.0.1:8800/v1/responses \
 - 把 `role:"tool"` / `tool_result` 的结果回传后，网关继续与模型多轮对话；
 - 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>`，以及 Anthropic 的 `any` / `tool`。
 - JSON 容错：未转义换行、非法反斜杠转义（如 `\s` / `\d`）、**字符串里漏转义的双引号**、尾随逗号、被截断的 JSON（未闭合字符串 / 括号不配对）、标签内混入说明文字等都会自动修复补全再解析，避免工具调用被丢弃或标签泄漏到正文；解析异常 / 孤立代理字符会安全降级，不会抛异常掐断 SSE 流。
+- 格式兼容：`<doubao_tool_call>` / `<tool_call>` 及标签内空白变体；`arguments` 支持对象 / 字符串 / 代码块、`args`/`input`/`params` 别名；支持嵌套 `{"function": {...}}`、`{"tool_calls": [...]}`、Python 单引号字典，以及非流式下模型漏写标签的纯 JSON 调用。
 
 ### 图片上传与识图
 

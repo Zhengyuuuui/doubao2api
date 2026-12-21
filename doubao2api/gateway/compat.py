@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """协议兼容层：模型后缀/思考强度、工具调用桥接、Anthropic Messages、OpenAI Responses、内置 MCP Server。"""
+import ast
 import json
 import os
+import re
 import time
 
 from ..util import json_dumps_safe, new_uuid, short_hash, logf
 
 TOOL_CALL_OPEN_TAG = "<doubao_tool_call>"
 TOOL_CALL_CLOSE_TAG = "</doubao_tool_call>"
+# 兼容模型偶尔写出的变体：<tool_call> / < doubao_tool_call > / </doubao_tool_call > 等
+_TOOL_TAG_RE = re.compile(r"<\s*(?:doubao_)?tool_call\s*>", re.I)
+_TOOL_CLOSE_RE = re.compile(r"<\s*/\s*(?:doubao_)?tool_call\s*>", re.I)
 
 SYSTEM_FINGERPRINT = "fp_doubao2api"
 
@@ -224,13 +229,15 @@ def build_tool_prompt(tools, tool_choice):
     b.append(TOOL_CALL_OPEN_TAG + "\n")
     b.append('{"name": "工具名", "arguments": {"参数名": "参数值"}}\n')
     b.append(TOOL_CALL_CLOSE_TAG + "\n")
-    b.append("4. arguments 必须是合法 JSON 对象（字符串内反斜杠如 \\\\s、\\\\d、\\\\n 请双写转义），"
-             "工具名必须与 <available_tools> 完全一致（保留所有下划线如 __），不要在标签外重复输出 JSON；"
+    b.append("4. arguments 必须是合法 JSON 对象：字符串里的双引号必须写成 \\\"，换行写成 \\n，反斜杠写成 \\\\；"
+             "工具名必须与 <available_tools> 完全一致（保留所有下划线如 __）；不要在标签外重复输出 JSON；"
              "若不需要调用工具，请直接用纯文本回答，不要输出 " + TOOL_CALL_OPEN_TAG + " 标签。\n")
+    b.append("5. 需要并行调用多个工具时，每个工具调用单独写一个 " + TOOL_CALL_OPEN_TAG + "..." +
+             TOOL_CALL_CLOSE_TAG + " 块（不要把多个对象塞进同一个标签）；收到工具返回结果后，基于结果继续完成任务。\n")
     if tool_choice == "required":
-        b.append("5. 【强制要求】本轮必须至少调用一个 <available_tools> 中的工具。\n")
+        b.append("6. 【强制要求】本轮必须至少调用一个 <available_tools> 中的工具。\n")
     elif tool_choice.startswith("tool:"):
-        b.append('5. 【强制要求】本轮必须调用工具 "%s"。\n' % tool_choice[5:])
+        b.append('6. 【强制要求】本轮必须调用工具 "%s"。\n' % tool_choice[5:])
     b.append("\n<available_tools>\n")
     for t in tools:
         b.append("- name: " + t["name"] + "\n")
@@ -244,6 +251,44 @@ def build_tool_prompt(tools, tool_choice):
 
 def _is_hex4(s, i):
     return i + 4 <= len(s) and all(c in "0123456789abcdefABCDEF" for c in s[i:i + 4])
+
+
+def _quote_looks_closing(s, i):
+    """判断字符串内第 i 个双引号是真闭合引号还是模型漏转义的内嵌引号。
+
+    规则：真闭合引号后面（跳过空白）应紧跟 , : } ] 或结尾；若是 } / ] 则继续向后
+    只允许出现闭括号/逗号/空白（或逗号后的下一个 key 引号），遇到代码内容则判为内嵌引号。
+    """
+    n = len(s)
+    j = i + 1
+    while j < n and s[j] in " \t\r\n":
+        j += 1
+    if j >= n:
+        return True
+    nxt = s[j]
+    if nxt in ",:":
+        return True
+    if nxt not in "}]":
+        return False
+    saw_comma = False
+    while j < n:
+        ch = s[j]
+        if ch in " \t\r\n":
+            j += 1
+            continue
+        if ch in "}]":
+            j += 1
+            continue
+        if ch == ",":
+            saw_comma = True
+            j += 1
+            continue
+        break
+    if j >= n:
+        return True
+    if saw_comma and (s[j] == '"' or s[j] in "{[-0123456789tfn"):
+        return True
+    return False
 
 
 def repair_tool_json(s):
@@ -271,13 +316,7 @@ def repair_tool_json(s):
             i += 1
             continue
         if ch == '"':
-            # 判断这是真闭合引号还是模型漏转义的内嵌引号：
-            # 后面（跳过空白）紧跟 JSON 分隔符或结尾才算真闭合，否则转义为 \"
-            j = i + 1
-            while j < n and s[j] in " \t\r\n":
-                j += 1
-            nxt = s[j] if j < n else ""
-            if nxt in ("", ",", "}", "]", ":"):
+            if _quote_looks_closing(s, i):
                 in_str = False
                 out.append(ch)
             else:
@@ -447,6 +486,12 @@ def _normalize_args(raw):
         s = raw.strip()
         if not s:
             return "{}"
+        if s.startswith("```"):
+            nl = s.find("\n")
+            if nl >= 0:
+                s = s[nl + 1:].strip()
+            if s.endswith("```"):
+                s = s[:-3].strip()
         try:
             obj = json.loads(s)
             if isinstance(obj, dict):
@@ -487,7 +532,12 @@ class ToolStreamFilter:
     def _normalize_call(self, item):
         if not isinstance(item, dict):
             return None
-        name = str(item.get("name") or "").strip()
+        src = item
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            src = dict(item)
+            src.update(fn)
+        name = str(src.get("name") or item.get("tool") or src.get("tool_name") or "").strip()
         if not name:
             return None
         if self.allowed and name not in self.allowed:
@@ -502,15 +552,39 @@ class ToolStreamFilter:
             if not matched:
                 return None
             name = matched
-        args_raw = item.get("arguments", item.get("input"))
+        args_raw = None
+        for k in ("arguments", "input", "args", "params", "parameters"):
+            if k in src and src[k] is not None:
+                args_raw = src[k]
+                break
         return {"id": self._next_id(), "name": name, "arguments": _normalize_args(args_raw)}
 
     def _parse_call_json(self, s):
         try:
             d = json.loads(s)
         except Exception:
-            return []
+            d = None
+            ss = (s or "").strip()
+            # 模型偶尔输出 Python 风格单引号字典（{'name': 'edit', ...}）
+            if 0 < len(ss) <= 200000 and ss[0] in "{[":
+                try:
+                    d = ast.literal_eval(ss)
+                except Exception:
+                    d = None
+            if d is None:
+                return []
         if isinstance(d, dict):
+            # 一些模型会包一层 {"tool_calls": [...]} 或 {"tool_call": {...}}
+            inner = d.get("tool_calls")
+            if isinstance(inner, list) and not (d.get("name") or d.get("function")):
+                out = [c for c in (self._normalize_call(x) for x in inner) if c]
+                if out:
+                    return out
+            one = d.get("tool_call")
+            if isinstance(one, dict) and not (d.get("name") or d.get("function")):
+                c = self._normalize_call(one)
+                if c:
+                    return [c]
             c = self._normalize_call(d)
             return [c] if c else []
         if isinstance(d, list) and d and all(isinstance(x, dict) for x in d):
@@ -607,22 +681,22 @@ class ToolStreamFilter:
         out = []
         while True:
             if not self.in_tag:
-                idx = self.pending.find(TOOL_CALL_OPEN_TAG)
-                if idx >= 0:
-                    out.append(self.pending[:idx])
-                    self.pending = self.pending[idx + len(TOOL_CALL_OPEN_TAG):]
+                m = _TOOL_TAG_RE.search(self.pending)
+                if m:
+                    out.append(self.pending[:m.start()])
+                    self.pending = self.pending[m.end():]
                     self.in_tag = True
                     continue
-                keep = _partial_prefix_len(self.pending, TOOL_CALL_OPEN_TAG)
+                keep = _partial_open_len(self.pending)
                 if keep < len(self.pending):
                     out.append(self.pending[: len(self.pending) - keep])
                     self.pending = self.pending[len(self.pending) - keep:]
                 break
-            end_idx = self.pending.find(TOOL_CALL_CLOSE_TAG)
-            if end_idx < 0:
+            m = _TOOL_CLOSE_RE.search(self.pending)
+            if not m:
                 break
-            raw_body = self.pending[:end_idx]
-            self.pending = self.pending[end_idx + len(TOOL_CALL_CLOSE_TAG):]
+            raw_body = self.pending[:m.start()]
+            self.pending = self.pending[m.end():]
             self.in_tag = False
             parsed = self._parse_payload(raw_body)
             if parsed:
@@ -654,12 +728,43 @@ def _partial_prefix_len(s, tag):
     return 0
 
 
+_PARTIAL_TAG_FULL = ("doubao_tool_call", "tool_call", "/doubao_tool_call", "/tool_call")
+
+
+def _partial_open_len(s):
+    """返回尾部可能是开口/闭合标签前缀（容忍空白与 <tool_call> 变体）的长度。"""
+    maxn = min(len(s), 32)
+    for n in range(maxn, 0, -1):
+        tail = s[-n:]
+        if not tail.startswith("<"):
+            continue
+        body = re.sub(r"\s+", "", tail[1:]).lower()
+        if any(f.startswith(body) for f in _PARTIAL_TAG_FULL):
+            return n
+    return 0
+
+
 def extract_tool_calls(full, tools, id_prefix="call_"):
     """非流式一次性提取文本与工具调用。"""
     f = ToolStreamFilter(tools, id_prefix)
     s1 = f.feed(full)
     s2, calls = f.flush()
-    return (s1 + s2).strip(), calls
+    text = (s1 + s2).strip()
+    if not calls and text:
+        # 模型漏写 <doubao_tool_call> 标签、整段就是 JSON 调用对象时的兜底（仅非流式）
+        cand = text
+        if cand.startswith("```"):
+            nl = cand.find("\n")
+            if nl >= 0:
+                cand = cand[nl + 1:]
+            cand = cand.strip()
+            if cand.endswith("```"):
+                cand = cand[:-3].strip()
+        if 0 < len(cand) <= 200000 and cand[0] in "{[":
+            parsed = f._parse_payload(cand)
+            if parsed:
+                return "", parsed
+    return text, calls
 
 
 # ---------------------------------------------------------------------------
