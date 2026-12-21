@@ -19,6 +19,7 @@ usage.jsonl
 # 运行时日志
 bridge.log
 keepalive_state.json
+local_cli_sessions.json
 
 # 系统
 .DS_Store

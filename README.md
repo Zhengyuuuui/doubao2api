@@ -331,6 +331,16 @@ r = client.chat.completions.create(
 - `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
 - `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
 
+**会话续接（不重复新建豆包对话）**：
+
+- 之前每次调用都是新的 `doubao -p`，所以每轮都会在豆包里新建对话；现在网关会按对话 key 缓存 CLI 的 `session_id`，后续轮次自动加 `--resume <session_id>` 续接原会话：
+  - 对话 key 优先级：`metadata.conversation_id` / `session_id`（顶层同名也可）→ 请求 `user` 字段 → 首条 `user` 消息哈希（多轮客户端携带完整 `messages` 时首条不变，最常用）；
+  - 续接时只把**本轮最新一条 user 消息**作为 `-p` 提示词（历史已在 CLI 会话中），首次/无映射时仍发送完整压平历史；
+  - 旧会话失效（上游返回错误 / 非零退出）时会自动清掉映射并整段重试一次新会话；客户端断开流式连接会杀掉本次 CLI 进程释放会话；
+  - 映射写入项目根 `local_cli_sessions.json`（可用 `DOUBAO2API_LOCAL_SESSIONS` 改路径），默认 TTL 72 小时；`local_cli.continue_session=false` 可关闭；
+  - 如需指定续接某个 CLI 会话，在请求体传 `local_session_id`（或 `resume_session_id`）；非流式响应里的 `local_cli.session_id` / `resumed` 可确认是否续接成功。
+  - 注意：若客户端每轮只发一条全新的用户消息（例如把「继续」当新对话发）且不带 `metadata` / `user`，网关无法判断它属于旧会话，只能新建——这时请带上 `user` 或 `metadata.conversation_id`。
+
 **为什么用 CLI 补齐了之前没实现的能力**：
 
 - 豆包工作模式有两种运行时：**云电脑**（`agent_task_param.runtime_type=1`，模型在服务端 Linux 沙箱里闭环执行，工具过程对调用方不可见）和 **本地电脑**（`runtime_type=2`，模型只规划，真正执行要由已登录的「本地执行端」完成：服务端通过 `tool_local` 队列下发 `cmd_call`，客户端执行后再 `upload_tool_call_result` + `msg/complete` 回传）。
@@ -388,6 +398,7 @@ r = client.chat.completions.create(
 | `local_cli.workspace` | 本地任务默认工作区（空则回退 `work_mode.workspace`，再回退进程当前目录） |
 | `local_cli.permission_mode` | CLI 权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
 | `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 600 秒）与附加 CLI 参数 |
+| `local_cli.continue_session` / `local_cli.session_ttl_hours` | 同一对话自动 `--resume` 续接 CLI 会话（默认开启，映射 TTL 默认 72 小时） |
 
 ## 🖥 控制台
 

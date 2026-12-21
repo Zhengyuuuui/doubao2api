@@ -56,6 +56,8 @@ def load_config(path):
     lc.setdefault("permission_mode", "always_allow")
     lc.setdefault("timeout_seconds", 600)
     lc.setdefault("extra_args", [])
+    lc.setdefault("continue_session", True)
+    lc.setdefault("session_ttl_hours", 72)
 
     up = c.setdefault("upstream", {})
     up.setdefault("chat_url", "https://www.doubao.com/chat/completion")

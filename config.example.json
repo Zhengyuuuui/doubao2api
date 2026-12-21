@@ -270,6 +270,8 @@
     "workspace": "",
     "permission_mode": "always_allow",
     "timeout_seconds": 600,
-    "extra_args": []
+    "extra_args": [],
+    "continue_session": true,
+    "session_ttl_hours": 72
   }
 }
