@@ -10,6 +10,7 @@ import json
 import os
 import queue
 import re
+import signal
 import shutil
 import subprocess
 import tempfile
@@ -292,6 +293,186 @@ def _resolve_cli_model(cfg, req):
         effort = mod["effort_override"]
     cli_effort = _EFFORT_TO_CLI.get(effort, "") if effort else ""
     return mod["display_model"] or model_id, model_id, cli_effort
+
+
+_SERVICE_LOCK = threading.RLock()
+_SERVICE = {
+    "proc": None, "started_at": 0.0, "last_check": 0.0,
+    "last_error": "", "paused": False, "thread": None,
+    "stop": threading.Event(),
+}
+
+
+def _service_pids():
+    """查找正在运行的 CLI 本地服务进程 PID。
+
+    覆盖 --service-start 前端包装进程，以及实际承担服务的 --type=service /
+    --type=service-daemon 进程（--service-start 前端在启动后会退出，只留后端）。
+    """
+    pg = "/usr/bin/pgrep" if os.path.exists("/usr/bin/pgrep") else (shutil.which("pgrep") or "")
+    if not pg:
+        return []
+    pids = set()
+    for pat in ("doubao --service-start", "doubao --type=service"):
+        try:
+            p = subprocess.run([pg, "-f", pat], capture_output=True, text=True, timeout=5)
+            for tok in (p.stdout or "").split():
+                if tok.strip().isdigit():
+                    pids.add(int(tok))
+        except Exception:
+            continue
+    return sorted(pids)
+
+
+def _service_log_path():
+    try:
+        from ..paths import ROOT
+        return os.path.join(ROOT, "cli_service.log")
+    except Exception:
+        return os.path.join(os.getcwd(), "cli_service.log")
+
+
+def service_snapshot(cfg):
+    lc = _cfg_cli(cfg)
+    with _SERVICE_LOCK:
+        proc = _SERVICE.get("proc")
+        proc_alive = bool(proc is not None and proc.poll() is None)
+        if proc is not None and not proc_alive:
+            try:
+                _SERVICE["last_error"] = "service-start 进程已退出（code=%s）" % proc.returncode
+            except Exception:
+                pass
+            _SERVICE["proc"] = None
+            proc = None
+        pids = _service_pids()
+        running = bool(proc_alive or pids)
+        started_at = float(_SERVICE.get("started_at") or 0.0)
+        return {
+            "enabled": bool(lc.get("enabled", True)),
+            "keepalive": bool(lc.get("service_keepalive", True)),
+            "check_seconds": float(lc.get("service_check_seconds") or 60),
+            "running": running,
+            "pids": pids,
+            "started_by_gateway": bool(running and started_at),
+            "paused": bool(_SERVICE.get("paused")),
+            "started_at": started_at,
+            "uptime_seconds": int(time.time() - started_at) if (proc_alive and started_at) else 0,
+            "last_check": float(_SERVICE.get("last_check") or 0.0),
+            "error": str(_SERVICE.get("last_error") or ""),
+        }
+
+
+def service_start(cfg):
+    """启动本机豆包 CLI 本地设备服务（后台常驻，供豆包工作模式本地电脑在线）。"""
+    with _SERVICE_LOCK:
+        _SERVICE["paused"] = False
+        proc = _SERVICE.get("proc")
+        if (proc is not None and proc.poll() is None) or _service_pids():
+            return service_snapshot(cfg)
+        try:
+            bin_path = find_bin(cfg)
+            lc = _cfg_cli(cfg)
+            ws = (lc.get("workspace") or (cfg.get("work_mode") or {}).get("workspace") or os.getcwd())
+            ws = os.path.abspath(os.path.expanduser(ws))
+            if not os.path.isdir(ws):
+                ws = os.getcwd()
+            log_path = _service_log_path()
+            try:
+                logf_file = open(log_path, "ab")
+            except Exception:
+                logf_file = subprocess.DEVNULL
+            try:
+                proc = subprocess.Popen(
+                    [bin_path, "--service-start"],
+                    stdin=subprocess.DEVNULL, stdout=logf_file, stderr=subprocess.STDOUT,
+                    cwd=ws, env=_env_for_bin(bin_path), start_new_session=True,
+                )
+            finally:
+                try:
+                    if logf_file is not subprocess.DEVNULL:
+                        logf_file.close()
+                except Exception:
+                    pass
+            _SERVICE["proc"] = proc
+            _SERVICE["started_at"] = time.time()
+            _SERVICE["last_error"] = ""
+        except Exception as e:
+            _SERVICE["last_error"] = str(e)[:200]
+        return service_snapshot(cfg)
+
+
+def service_stop(cfg):
+    """停止 CLI 本地服务，并暂停网关自动保活（直到再次手动/自动启动）。"""
+    with _SERVICE_LOCK:
+        _SERVICE["paused"] = True
+        try:
+            bin_path = find_bin(cfg)
+        except Exception:
+            bin_path = ""
+        if bin_path:
+            try:
+                subprocess.run([bin_path, "--service-stop"], capture_output=True, text=True,
+                               timeout=15, env=_env_for_bin(bin_path))
+            except Exception:
+                pass
+        proc = _SERVICE.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                _kill_quiet(proc)
+        for pid in _service_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+        _SERVICE["proc"] = None
+        _SERVICE["started_at"] = 0.0
+        _SERVICE["last_error"] = ""
+        return service_snapshot(cfg)
+
+
+def _service_keepalive_loop(cfg):
+    stop_ev = _SERVICE["stop"]
+    if stop_ev.wait(1.0):
+        return
+    while not stop_ev.is_set():
+        try:
+            lc = _cfg_cli(cfg)
+            _SERVICE["last_check"] = time.time()
+            keep = bool(lc.get("service_keepalive", True))
+            if keep and not _SERVICE.get("paused"):
+                snap = service_snapshot(cfg)
+                proc = _SERVICE.get("proc")
+                proc_alive = bool(proc is not None and proc.poll() is None)
+                if not snap.get("running") and not proc_alive:
+                    # 距上次启动至少 5 秒，避免启动即崩溃时疯狂重启
+                    if time.time() - float(_SERVICE.get("started_at") or 0.0) >= 5:
+                        service_start(cfg)
+            interval = float(lc.get("service_check_seconds") or 60)
+            if interval < 5:
+                interval = 5
+        except Exception as e:
+            _SERVICE["last_error"] = str(e)[:200]
+            interval = 60
+        stop_ev.wait(interval)
+
+
+def service_manager_start(cfg):
+    """在网关进程内启动 CLI 服务保活线程（幂等）。"""
+    lc = _cfg_cli(cfg)
+    if not lc.get("enabled", True):
+        return
+    with _SERVICE_LOCK:
+        t = _SERVICE.get("thread")
+        if t is not None and t.is_alive():
+            return
+        _SERVICE["stop"].clear()
+        thread = threading.Thread(target=_service_keepalive_loop, args=(cfg,),
+                                  daemon=True, name="cli-service-keepalive")
+        _SERVICE["thread"] = thread
+        thread.start()
 
 
 def build_command(cfg, req, allow_resume=True):
@@ -815,7 +996,7 @@ def status(cfg):
         "enabled": bool(lc.get("enabled", True)),
         "workspace": (lc.get("workspace") or (cfg.get("work_mode") or {}).get("workspace") or os.getcwd()),
         "permission_mode": lc.get("permission_mode", "always_allow"),
-        "timeout_seconds": lc.get("timeout_seconds", 600),
+        "timeout_seconds": lc.get("timeout_seconds", 1800),
         "available": False,
     }
     try:
@@ -836,6 +1017,13 @@ def status(cfg):
             pass
     except Exception as e:
         info["error"] = str(e)
+    try:
+        snap = service_snapshot(cfg)
+        info["service_keepalive"] = snap["keepalive"]
+        info["service_running"] = snap["running"]
+        info["service_pids"] = snap["pids"]
+    except Exception:
+        pass
     return info
 
 

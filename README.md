@@ -69,8 +69,15 @@ doubao2api-py/
 │       ├── unified_server.py / browser_client.py / chrome_launcher.py
 │       ├── client.py / qr_login.py / captcha_*.py / tool_calling.py ...
 │       └── static/          # 浏览器后端自带的 admin 静态页
+├── docs/images/local-cli-opencode.jpg   # README 实测截图
 └── requirements.txt
 ```
+
+## 📸 实测截图
+
+豆包「本地电脑（MacBook Pro）」在线执行 + OpenCode 通过网关调用本地 CLI 端点：
+
+![doubao2api 本地 CLI + OpenCode](docs/images/local-cli-opencode.jpg)
 
 ## 🚀 安装与启动
 
@@ -354,6 +361,12 @@ r = client.chat.completions.create(
 - 流式响应期间后台线程同时读取 CLI 的 stdout/stderr（避免长任务 stderr 管道写满卡死），并每 10 秒发送一次 SSE 注释心跳 `: keepalive`，长任务期间客户端不会因长时间无数据判定断流；客户端断开时会立即杀掉 CLI 进程。`local_cli.timeout_seconds` 默认 1800 秒；如果任务超时被网关杀掉，豆包云端任务可能仍会继续跑完，客户端重试会再开一个豆包对话——所以不要在长任务未返回前手动重发，必要时把超时调大。
 - 说明：豆包 CLI 的 `--output-format stream-json` 不输出隐藏思考正文（豆包工作模式服务端也仅下发 `cot_ui_style=summary` 的阶段标题，不提供完整 CoT），所以 `/v1/local` 拿不到完整思考内容；需要 `reasoning_content`（阶段标题）时请走 `/v1` 号池工作模式。
 
+**本地 CLI 服务保活（网关自动管理）**：
+
+- 网关内置 `cli-service-keepalive` 后台线程（`local_cli.service_keepalive=true`，默认开启）：每 `service_check_seconds`（默认 60 秒）检查本机豆包 CLI 本地服务进程（`doubao --service-start` / `--type=service`），不存在时自动拉起 `doubao --service-start`（首次初始化约 30～50 秒，进程日志写入 `cli_service.log`），保证豆包工作模式里的「本地电脑（MacBook Pro）」常驻在线。
+- 控制台「号池 → 本地 CLI 服务（保活）」卡片可查看运行状态、PID、上次检查时间/错误，并可手动「启动 / 停止」；手动停止会暂停自动保活，直到再次点击启动。
+- 对应管理接口（仅回环或管理令牌）：`GET /api/local-cli/service`、`POST /api/local-cli/service/start`、`POST /api/local-cli/service/stop`；`GET /v1/local/status` 也会附带 `service_keepalive` / `service_running` / `service_pids`。
+
 **会话续接（不重复新建豆包对话）**：
 
 - 之前每次调用都是新的 `doubao -p`，所以每轮都会在豆包里新建对话；现在网关会按对话 key 缓存 CLI 的 `session_id`，后续轮次自动加 `--resume <session_id>` 续接原会话：
@@ -422,6 +435,8 @@ r = client.chat.completions.create(
 | `local_cli.permission_mode` | CLI 权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
 | `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 1800 秒；Agent 长任务建议保持 ≥900）与附加 CLI 参数 |
 | `local_cli.continue_session` / `local_cli.session_ttl_hours` | 同一对话自动 `--resume` 续接 CLI 会话（默认开启，映射 TTL 默认 72 小时） |
+| `local_cli.prompt_mode` / `local_cli.heartbeat_seconds` | 提示词模式：`minimal`（默认，仅发本轮 user 消息）/ `full`；SSE 心跳间隔（默认 10 秒） |
+| `local_cli.service_keepalive` / `local_cli.service_check_seconds` | 网关自动保活本机 CLI 本地服务（默认开启，每 60 秒检查并在缺失时执行 `doubao --service-start`） |
 
 ## 🖥 控制台
 

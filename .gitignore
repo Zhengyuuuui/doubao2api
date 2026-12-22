@@ -18,6 +18,7 @@ usage.jsonl
 
 # 运行时日志
 bridge.log
+cli_service.log
 keepalive_state.json
 local_cli_sessions.json
 

@@ -574,6 +574,22 @@ def build_app():
         return {"results": res, "total": len(res),
                 "ok": len([x for x in res if x.get("ok")])}
 
+    # ---------- 本地 CLI 服务保活（豆包「本地电脑」常驻执行端）----------
+    @app.get("/api/local-cli/service")
+    def api_local_cli_service(request: Request):
+        _admin_auth(request)
+        return local_cli.service_snapshot(cfg)
+
+    @app.post("/api/local-cli/service/start")
+    def api_local_cli_service_start(request: Request):
+        _admin_auth(request)
+        return local_cli.service_start(cfg)
+
+    @app.post("/api/local-cli/service/stop")
+    def api_local_cli_service_stop(request: Request):
+        _admin_auth(request)
+        return local_cli.service_stop(cfg)
+
     @app.post("/api/models/test")
     async def api_model_test(request: Request):
         _admin_auth(request)
@@ -757,4 +773,9 @@ def build_app():
 
     app = _wrap_pool_chat_dispatch(app, cfg, srv)
     wrapped = _wrap_cors(app, cfg)
+    # 启动 CLI 本地服务保活线程（local_cli.service_keepalive 开启时生效）
+    try:
+        local_cli.service_manager_start(cfg)
+    except Exception:
+        pass
     return wrapped, srv

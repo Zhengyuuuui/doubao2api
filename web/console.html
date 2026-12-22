@@ -701,6 +701,25 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
           </div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-h">
+          <h2>本地 CLI 服务（保活）</h2>
+          <div class="grow"></div>
+          <span class="chip chip-idle" id="cliSvcInfo">—</span>
+          <button class="btn btn-sm" id="btnCliSvcRefresh">刷新</button>
+          <button class="btn btn-sm" id="btnCliSvcStart">启动</button>
+          <button class="btn btn-sm btn-danger" id="btnCliSvcStop">停止</button>
+        </div>
+        <div class="card-b">
+          <dl class="kv">
+            <dt>服务状态</dt><dd id="cliSvcState">—</dd>
+            <dt>进程 PID</dt><dd id="cliSvcPids">—</dd>
+            <dt>自动保活</dt><dd id="cliSvcKeepalive">—</dd>
+            <dt>最近检查 / 错误</dt><dd id="cliSvcNote">—</dd>
+          </dl>
+        </div>
+      </div>
     </section>
 
     <!-- ================= 密钥 ================= -->
@@ -1135,7 +1154,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
   const loaders = {
     home: pullHome,
     accounts: pullAccounts,
-    pool: () => { pullPool(); pullCheckin(); pullKeepalive(); },
+    pool: () => { pullPool(); pullCheckin(); pullKeepalive(); pullCliService(); },
     keys: () => { pullKeys(); pullUsage(); renderEndpoints(); },
     models: pullModels,
     lab: ensureLabModels,
@@ -1608,7 +1627,7 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
     )), 5, '还没有签到记录');
   }
 
-  q('#btnPullPool').addEventListener('click', () => { pullPool(); pullCheckin(); pullKeepalive(); });
+  q('#btnPullPool').addEventListener('click', () => { pullPool(); pullCheckin(); pullKeepalive(); pullCliService(); });
 
   q('#btnCheckin').addEventListener('click', async () => {
     const btn = q('#btnCheckin');
@@ -1661,6 +1680,57 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       pullKeepalive();
     } catch (e) { say('保活失败：' + e.message, 'err'); }
     btn.disabled = false; btn.textContent = '立即保活';
+  });
+
+  /* ---------------- 本地 CLI 服务保活 ---------------- */
+  async function pullCliService() {
+    let d;
+    try { d = await getJSON('/api/local-cli/service'); }
+    catch (e) {
+      q('#cliSvcInfo').textContent = '加载失败';
+      q('#cliSvcInfo').className = 'chip chip-bad';
+      q('#cliSvcState').textContent = e.message || '请求失败';
+      return;
+    }
+    const running = !!d.running;
+    q('#cliSvcInfo').textContent = (d.keepalive ? '保活已开启' : '保活已关闭') + ' · ' + (running ? '运行中' : '未运行');
+    q('#cliSvcInfo').className = 'chip ' + (running ? 'chip-ok' : (d.paused ? 'chip-idle' : 'chip-warn'));
+    let state = running
+      ? (d.started_by_gateway ? '由网关保活启动（常驻）' : '外部启动 / 已在运行')
+      : (d.paused ? '已手动停止（自动保活暂停）' : '未运行，保活线程会在下次检查时自动拉起');
+    if (d.paused) state += ' · 自动保活已暂停';
+    q('#cliSvcState').textContent = state;
+    q('#cliSvcPids').textContent = (d.pids && d.pids.length) ? d.pids.join(', ') : '—';
+    const iv = Math.max(5, Math.round(d.check_seconds || 60));
+    q('#cliSvcKeepalive').textContent = (d.keepalive ? '开启' : '关闭') + ' · 每 ' + iv + ' 秒检查' +
+      (d.uptime_seconds ? ' · 已运行 ' + d.uptime_seconds + 's' : '');
+    q('#cliSvcNote').textContent = d.error
+      ? ('错误：' + d.error)
+      : ('最近检查：' + (d.last_check ? stamp(d.last_check) : '—'));
+  }
+
+  q('#btnCliSvcRefresh').addEventListener('click', pullCliService);
+
+  q('#btnCliSvcStart').addEventListener('click', async () => {
+    const btn = q('#btnCliSvcStart');
+    btn.disabled = true; btn.textContent = '启动中…';
+    try {
+      const d = await sendJSON('/api/local-cli/service/start', {});
+      say(d.running ? 'CLI 本地服务已启动' : '已发起启动（首次初始化可能需要几十秒）', 'ok');
+    } catch (e) { say('启动 CLI 服务失败：' + e.message, 'err'); }
+    btn.disabled = false; btn.textContent = '启动';
+    pullCliService();
+  });
+
+  q('#btnCliSvcStop').addEventListener('click', async () => {
+    const btn = q('#btnCliSvcStop');
+    btn.disabled = true; btn.textContent = '停止中…';
+    try {
+      await sendJSON('/api/local-cli/service/stop', {});
+      say('CLI 本地服务已停止（自动保活已暂停，点击“启动”可恢复）', 'ok');
+    } catch (e) { say('停止 CLI 服务失败：' + e.message, 'err'); }
+    btn.disabled = false; btn.textContent = '停止';
+    pullCliService();
   });
 
   (function fillModeCurl() {

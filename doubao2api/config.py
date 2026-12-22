@@ -60,6 +60,8 @@ def load_config(path):
     lc.setdefault("session_ttl_hours", 72)
     lc.setdefault("prompt_mode", "minimal")
     lc.setdefault("heartbeat_seconds", 10)
+    lc.setdefault("service_keepalive", True)
+    lc.setdefault("service_check_seconds", 60)
 
     up = c.setdefault("upstream", {})
     up.setdefault("chat_url", "https://www.doubao.com/chat/completion")

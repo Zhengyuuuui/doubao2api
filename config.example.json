@@ -274,6 +274,8 @@
     "continue_session": true,
     "session_ttl_hours": 72,
     "prompt_mode": "minimal",
-    "heartbeat_seconds": 10
+    "heartbeat_seconds": 10,
+    "service_keepalive": true,
+    "service_check_seconds": 60
   }
 }
