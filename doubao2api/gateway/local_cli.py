@@ -762,38 +762,64 @@ def status(cfg):
 
 
 def list_models(cfg):
-    """调用 `doubao model list --json`，返回 OpenAI 风格模型列表。"""
+    """返回网关对外的友好模型清单（对齐控制台「模型」页），附带对应 CLI 模型 ID 与思考强度。
+
+    CLI 原生模型 ID 有些是数字（4/5/9）或内部 key（person-* / seed-*），直接暴露给客户端
+    会出现“模型名字为 4/5/9”的显示问题；这里统一用网关模型名（config.json 的 models）作为 id，
+    name 用 model_params.display，cli_model_id 保留真实映射方便排查。
+    """
+    from ..config import model_list, resolve_model
+    cli_map = {}
+    cli_error = ""
     try:
         bin_path = find_bin(cfg)
         p = subprocess.run([bin_path, "model", "list", "--json"], capture_output=True,
-                           text=True, timeout=60, env=_env_for_bin(bin_path))
+                           text=True, errors="replace", timeout=60, env=_env_for_bin(bin_path))
+        models = []
+        for line in (p.stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "result":
+                res = ev.get("result") or {}
+                if isinstance(res, dict) and isinstance(res.get("models"), list):
+                    models = res["models"]
+                    break
+        for m in models:
+            if isinstance(m, dict) and m.get("id") is not None:
+                cli_map[str(m.get("id"))] = m
+        if not cli_map:
+            cli_error = (p.stderr or "").strip()[-160:] or "CLI 未返回模型清单（可能未登录：doubao login）"
     except Exception as e:
-        return {"object": "list", "data": [], "error": str(e)}
-    models = []
-    for line in (p.stdout or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if ev.get("type") == "result":
-            res = ev.get("result") or {}
-            if isinstance(res, dict) and isinstance(res.get("models"), list):
-                models = res["models"]
-                break
+        cli_error = str(e)[:160]
+
     data = []
-    for m in models:
-        if not isinstance(m, dict):
-            continue
-        data.append({
-            "id": m.get("id", ""),
+    for name in model_list(cfg):
+        mid = str(resolve_model(cfg, name) or name)
+        cm = cli_map.get(mid) or {}
+        mp = (cfg.get("model_params") or {}).get(name) or {}
+        win = str(mp.get("total_window_size") or (cfg.get("work_mode") or {}).get("total_window_size") or "")
+        item = {
+            "id": name,
             "object": "model",
             "owned_by": "doubao-cli",
-            "name": m.get("name", ""),
-            "is_default": bool(m.get("is_default")),
-            "efforts": m.get("efforts") or [],
-            "default_effort": m.get("default_effort", ""),
-        })
-    return {"object": "list", "data": data}
+            "name": mp.get("display") or cm.get("name") or name,
+            "cli_model_id": mid,
+            "is_default": name == cfg.get("default_model"),
+            "efforts": cm.get("efforts") or [],
+            "default_effort": cm.get("default_effort", ""),
+        }
+        if not cli_map or cm:
+            item["available_in_cli"] = bool(cm) or not cli_map
+        if win.isdigit() and int(win) > 0:
+            item["context_length"] = int(win)
+            item["max_tokens"] = int(win)
+        data.append(item)
+    out = {"object": "list", "data": data}
+    if cli_error:
+        out["error"] = cli_error
+    return out

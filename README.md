@@ -185,7 +185,7 @@ Base URL 可以填 `http://127.0.0.1:8800/v1` 或 `http://127.0.0.1:8800/v1/pool
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/v1/local/status` | CLI 是否可用、版本、工作区、后台服务状态 |
-| GET | `/v1/local/models` | 通过 `doubao model list --json` 获取 CLI 可用模型 |
+| GET | `/v1/local/models` | 返回与控制台「模型」页一致的友好模型名（`name` 为显示名，`cli_model_id` 为映射到的 CLI 原生 ID，含 `efforts` / `context_length`） |
 | POST | `/v1/local/chat/completions` | OpenAI 兼容对话，支持 `stream`、`model`、`reasoning_effort`、`workspace`、`permission_mode` |
 
 ### 浏览器链路（多模态）
@@ -329,7 +329,7 @@ r = client.chat.completions.create(
 
 | 网关字段 | CLI 参数 |
 |---|---|
-| `model`（沿用我们的模型名/别名，自动映射为 CLI 模型 ID） | `--model` |
+| `model`（沿用我们的模型名/别名，自动映射为 CLI 模型 ID；`GLM-5.3-Flash` 这类大小写差异也能匹配） | `--model` |
 | 模型后缀 / `reasoning_effort`（`none/low/medium/high/xhigh/max`） | `--effort` |
 | `workspace`（请求字段 → `local_cli.workspace` → `work_mode.workspace` → 网关当前目录） | `-C` |
 | `permission_mode`（默认 `always_allow`） | `--permission-mode` |
@@ -344,6 +344,8 @@ r = client.chat.completions.create(
 - `stream_event` 的 `content_block_delta.text_delta` → 流式 `delta.content`；`thinking_delta` → `delta.reasoning_content`；
 - `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
 - `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
+
+> `/v1/local/models` 返回的 `id` / `name` 已对齐控制台「模型」页（如 `auto` / 自动、`doubao-2.1-pro` / 豆包 2.1 Pro、`doubao-2.2-turbo` / 豆包 2.2 Turbo），不再直接暴露 CLI 的 `4` / `5` / `9` / `seed-*` / `person-*` 原生 ID；对应关系看每项的 `cli_model_id`。CLI 当前还额外有 `Kimi 3.2 Flash`、`Doubao 2.1 Turbo` 两个未列入网关清单的模型，需要的话可在 `config.json` 的 `model_aliases` + `models` 里自行添加。
 
 **会话续接（不重复新建豆包对话）**：
 
@@ -477,7 +479,7 @@ r = client.chat.completions.create(
 # 号池模型列表：应返回 object=list, data 20 个
 curl -s http://127.0.0.1:8800/v1/models -H 'Authorization: Bearer <你的密钥>' | head -c 200
 
-# 本地 CLI 模型列表：应返回 object=list, data 22 个（取决于 CLI 版本）
+# 本地 CLI 模型列表：应返回 object=list，data 与控制台模型页一致（20 个）
 curl -s http://127.0.0.1:8800/v1/local/models -H 'Authorization: Bearer <你的密钥>' | head -c 200
 ```
 
