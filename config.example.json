@@ -272,6 +272,8 @@
     "timeout_seconds": 600,
     "extra_args": [],
     "continue_session": true,
-    "session_ttl_hours": 72
+    "session_ttl_hours": 72,
+    "prompt_mode": "minimal",
+    "heartbeat_seconds": 10
   }
 }

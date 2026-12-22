@@ -347,6 +347,13 @@ r = client.chat.completions.create(
 
 > `/v1/local/models` 返回的 `id` / `name` 已对齐控制台「模型」页（如 `auto` / 自动、`doubao-2.1-pro` / 豆包 2.1 Pro、`doubao-2.2-turbo` / 豆包 2.2 Turbo），不再直接暴露 CLI 的 `4` / `5` / `9` / `seed-*` / `person-*` 原生 ID；对应关系看每项的 `cli_model_id`。CLI 当前还额外有 `Kimi 3.2 Flash`、`Doubao 2.1 Turbo` 两个未列入网关清单的模型，需要的话可在 `config.json` 的 `model_aliases` + `models` 里自行添加。
 
+**发给 CLI 的提示词 & 工作区（默认 minimal）**：
+
+- `local_cli.prompt_mode` 默认 `minimal`：只把**本轮最新一条 user 消息**作为 `-p` 提示词交给 CLI，不再把客户端的 system prompt / 完整历史压平塞进去——这样豆包对话页面里看到的就是用户实际发的那句话（首条消息不会被 78KB 的 OpenCode 系统提示占满），多轮上下文由 CLI 自己的 `--resume` 会话维持；需要旧行为可设为 `full`。
+- 工作区获取顺序：请求体 `workspace` → `local_cli.workspace` → 从系统提示 `<env> Working directory: ...` 自动识别（OpenCode 会写）→ `work_mode.workspace` → 网关当前目录。
+- 流式响应期间后台线程同时读取 CLI 的 stdout/stderr（避免长任务 stderr 管道写满卡死），并每 10 秒发送一次 SSE 注释心跳 `: keepalive`，长任务期间客户端不会因长时间无数据判定断流；客户端断开时会立即杀掉 CLI 进程。
+- 说明：豆包 CLI 的 `--output-format stream-json` 不输出隐藏思考正文（豆包工作模式服务端也仅下发 `cot_ui_style=summary` 的阶段标题，不提供完整 CoT），所以 `/v1/local` 拿不到完整思考内容；需要 `reasoning_content`（阶段标题）时请走 `/v1` 号池工作模式。
+
 **会话续接（不重复新建豆包对话）**：
 
 - 之前每次调用都是新的 `doubao -p`，所以每轮都会在豆包里新建对话；现在网关会按对话 key 缓存 CLI 的 `session_id`，后续轮次自动加 `--resume <session_id>` 续接原会话：

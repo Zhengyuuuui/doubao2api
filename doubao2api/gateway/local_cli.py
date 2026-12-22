@@ -8,6 +8,8 @@
 import hashlib
 import json
 import os
+import queue
+import re
 import shutil
 import subprocess
 import tempfile
@@ -171,6 +173,32 @@ def _env_for_bin(bin_path):
     return env
 
 
+_ENV_CWD_RE = re.compile(
+    r"(?:Working directory|Workspace root folder|cwd)\s*[:：]\s*(\S+)")
+
+
+def _detect_workspace_from_messages(req):
+    """从客户端系统提示里识别工作目录（OpenCode 会在 <env> 里写明 Working directory）。"""
+    if not isinstance(req, dict):
+        return ""
+    found = ""
+    for m in req.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("role") or "").strip().lower() not in ("system", "developer"):
+            continue
+        t = _msg_text(m)
+        for mm in _ENV_CWD_RE.finditer(t):
+            cand = mm.group(1).strip().strip("\"'`")
+            cand = os.path.abspath(os.path.expanduser(cand))
+            if os.path.isdir(cand):
+                found = cand
+                break
+        if found:
+            break
+    return found
+
+
 def resolve_workspace(cfg, req):
     lc = _cfg_cli(cfg)
     ws = ""
@@ -178,6 +206,8 @@ def resolve_workspace(cfg, req):
         ws = (req.get("workspace") or "").strip() if isinstance(req.get("workspace"), str) else ""
     if not ws:
         ws = (lc.get("workspace") or "").strip()
+    if not ws:
+        ws = _detect_workspace_from_messages(req)
     if not ws:
         ws = ((cfg.get("work_mode") or {}).get("workspace") or "").strip()
     if not ws:
@@ -287,6 +317,7 @@ def build_command(cfg, req, allow_resume=True):
                     break
         resume_sid = explicit or _get_cached_session(cfg, conv_key)
 
+    minimal = (lc.get("prompt_mode") or "minimal") != "full"
     prompt = ""
     if resume_sid:
         prompt = build_turn_prompt(req)
@@ -294,7 +325,12 @@ def build_command(cfg, req, allow_resume=True):
             # 找不到本轮 user 文本（例如工具结果续轮）时退回完整压平提示
             resume_sid = ""
     if not resume_sid:
-        prompt = build_prompt(req)
+        if minimal:
+            # 只把本轮 user 消息交给 CLI，避免把客户端的 system prompt / 长历史压平后
+            # 原样显示在豆包对话页面（CLI 自己有 agent system prompt 与 --resume 会话）
+            prompt = build_turn_prompt(req) or build_prompt(req)
+        else:
+            prompt = build_prompt(req)
 
     cmd = [bin_path, "-p", prompt, "-C", ws]
     if resume_sid:
@@ -397,13 +433,19 @@ def _chunk(chunk_id, created, model, delta, finish=None):
 
 
 def stream_chat(cfg, srv, req, key_id):
-    """OpenAI SSE 流式生成器（同步 generator）。同对话自动 --resume 续接 CLI 会话。"""
+    """OpenAI SSE 流式生成器（同步 generator）。同对话自动 --resume 续接 CLI 会话。
+
+    长任务期间定期发送 SSE 注释心跳（: keepalive），同时后台线程持续读取 CLI 的
+    stdout/stderr，避免 stderr 管道写满导致 CLI 卡死或客户端因长时间无数据判定断流。
+    """
     started = time.time()
     timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
+    hb_interval = float(_cfg_cli(cfg).get("heartbeat_seconds") or 10)
     role_sent = False
     chunk_id = None
     created = 0
     display_model = ""
+
     for attempt in (0, 1):
         try:
             info = build_command(cfg, req, allow_resume=(attempt == 0))
@@ -428,6 +470,23 @@ def stream_chat(cfg, srv, req, key_id):
             yield "data: [DONE]\n\n"
             return
 
+        q = queue.Queue()
+
+        def _reader(stream, kind, _q=q):
+            try:
+                for line in stream:
+                    _q.put((kind, line))
+            except Exception:
+                pass
+            finally:
+                try:
+                    _q.put((kind + "_end", None))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_reader, args=(proc.stdout, "out"), daemon=True).start()
+        threading.Thread(target=_reader, args=(proc.stderr, "err"), daemon=True).start()
+
         emitted_text = []
         emitted_reason = []
         streamed_msgs = set()
@@ -437,19 +496,47 @@ def stream_chat(cfg, srv, req, key_id):
         saw_result = False
         result_ok = False
         result_err_text = ""
-        timed_out = [False]
-        stderr = ""
-        read_err = None
+        stderr_tail = []
+        deadline = time.monotonic() + timeout
+        last_hb = time.monotonic()
+        stdout_done = False
+        timed_out = False
+        aborted = False
 
-        def killer():
-            timed_out[0] = True
-            _kill_quiet(proc)
-
-        timer = threading.Timer(timeout, killer)
-        timer.daemon = True
-        timer.start()
         try:
-            for ev in _iter_cli_events(proc.stdout, timeout, proc):
+            while True:
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    _kill_quiet(proc)
+                    break
+                try:
+                    kind, line = q.get(timeout=0.5)
+                except queue.Empty:
+                    if stdout_done and proc.poll() is not None:
+                        break
+                    if time.monotonic() - last_hb >= hb_interval:
+                        last_hb = time.monotonic()
+                        yield ": keepalive\n\n"
+                    continue
+                if kind == "err":
+                    stderr_tail.append(str(line).rstrip())
+                    if len(stderr_tail) > 30:
+                        stderr_tail.pop(0)
+                    continue
+                if kind == "err_end":
+                    continue
+                if kind == "out_end":
+                    stdout_done = True
+                    if proc.poll() is not None or saw_result or timed_out:
+                        break
+                    continue
+                line_s = (line or "").strip()
+                if not line_s:
+                    continue
+                try:
+                    ev = json.loads(line_s)
+                except ValueError:
+                    continue
                 t = ev.get("type")
                 if t == "system" and ev.get("session_id"):
                     session_id = ev["session_id"]
@@ -463,9 +550,11 @@ def stream_chat(cfg, srv, req, key_id):
                         dt = d.get("type")
                         if dt == "text_delta" and d.get("text"):
                             emitted_text.append(d["text"])
+                            last_hb = time.monotonic()
                             yield _chunk(chunk_id, created, display_model, {"content": d["text"]})
                         elif dt == "thinking_delta" and d.get("thinking"):
                             emitted_reason.append(d["thinking"])
+                            last_hb = time.monotonic()
                             yield _chunk(chunk_id, created, display_model,
                                          {"reasoning_content": d["thinking"]})
                 elif t == "assistant":
@@ -476,9 +565,11 @@ def stream_chat(cfg, srv, req, key_id):
                         continue
                     if text:
                         emitted_text.append(text)
+                        last_hb = time.monotonic()
                         yield _chunk(chunk_id, created, display_model, {"content": text})
                     if think:
                         emitted_reason.append(think)
+                        last_hb = time.monotonic()
                         yield _chunk(chunk_id, created, display_model, {"reasoning_content": think})
                 elif t == "result":
                     saw_result = True
@@ -496,47 +587,34 @@ def stream_chat(cfg, srv, req, key_id):
                         final_text = content
                     if not emitted_text and final_text and result_ok:
                         emitted_text.append(final_text)
+                        last_hb = time.monotonic()
                         yield _chunk(chunk_id, created, display_model, {"content": final_text})
+                    break
         except GeneratorExit:
-            # 客户端断开：杀掉 CLI 进程，避免残留任务占住会话
+            aborted = True
             _kill_quiet(proc)
             try:
                 proc.wait(timeout=2)
             except Exception:
                 pass
-            timer.cancel()
             raise
-        except Exception as e:
-            read_err = e
-            _kill_quiet(proc)
         finally:
-            try:
-                timer.cancel()
-            except Exception:
-                pass
-            if read_err is None:
+            if not aborted:
                 try:
-                    stderr = (proc.stderr.read() if proc.stderr else "") or ""
-                except Exception:
-                    stderr = ""
-                try:
-                    proc.wait(timeout=5)
+                    if proc.poll() is None:
+                        proc.wait(timeout=3)
                 except Exception:
                     _kill_quiet(proc)
 
+        stderr = "\n".join(stderr_tail)
         full_text = "".join(emitted_text)
-        failed = (timed_out[0]
+        failed = (timed_out
                   or (not result_ok and not emitted_text and not emitted_reason))
         # 续接失败（会话不存在/已失效）且此前尚未输出内容：清掉映射、整段重试一次新会话
-        if (read_err is not None or failed) and attempt == 0 and info.get("resume_session") \
-                and not emitted_text and not emitted_reason:
+        if failed and attempt == 0 and info.get("resume_session") and not emitted_text and not emitted_reason:
             _forget_session(info["conv_key"])
             continue
-        if read_err is not None:
-            yield _sse_error("读取 CLI 输出失败: %s" % read_err)
-            yield "data: [DONE]\n\n"
-            return
-        if timed_out[0]:
+        if timed_out:
             yield _sse_error("本地任务超时（%ds）" % int(timeout))
             yield "data: [DONE]\n\n"
             return
