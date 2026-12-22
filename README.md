@@ -467,6 +467,7 @@ r = client.chat.completions.create(
 - ❌ `http://127.0.0.1:8800/v1/v1`、`.../v1/pool/v1` 之类的重复前缀
 - ❌ 没有带 API Key：模型列表接口需要 `Authorization: Bearer <密钥>`（或 `x-api-key`），未带/密钥错误会 401，客户端也可能显示成“找不到模型列表端点”
 - ❌ 用 `/v1/local` 但本机豆包 CLI 没安装或没登录：`/v1/local/models` 会返回空列表或 `error` 字段，先执行 `doubao auth status --verify`，或看 `GET /v1/local/status`
+- ❌ 浏览器地址栏直接打开 `/v1/local/models`：会返回 401 `invalid api key`（地址栏无法带 Header）。`/v1/local/*` 用的就是号池同一套 `sk-...` 密钥，必须由客户端发 `Authorization: Bearer <密钥>` 或 `x-api-key: <密钥>`；直接用 curl 或配置了 API Key 的客户端即可。
 
 自查命令（出现报错时先用 curl 确认）：
 
