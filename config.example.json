@@ -269,7 +269,7 @@
     "bin": "doubao",
     "workspace": "",
     "permission_mode": "always_allow",
-    "timeout_seconds": 600,
+    "timeout_seconds": 1800,
     "extra_args": [],
     "continue_session": true,
     "session_ttl_hours": 72,

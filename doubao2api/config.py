@@ -54,7 +54,7 @@ def load_config(path):
     lc.setdefault("bin", "doubao")
     lc.setdefault("workspace", "")
     lc.setdefault("permission_mode", "always_allow")
-    lc.setdefault("timeout_seconds", 600)
+    lc.setdefault("timeout_seconds", 1800)
     lc.setdefault("extra_args", [])
     lc.setdefault("continue_session", True)
     lc.setdefault("session_ttl_hours", 72)

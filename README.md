@@ -351,7 +351,7 @@ r = client.chat.completions.create(
 
 - `local_cli.prompt_mode` 默认 `minimal`：只把**本轮最新一条 user 消息**作为 `-p` 提示词交给 CLI，不再把客户端的 system prompt / 完整历史压平塞进去——这样豆包对话页面里看到的就是用户实际发的那句话（首条消息不会被 78KB 的 OpenCode 系统提示占满），多轮上下文由 CLI 自己的 `--resume` 会话维持；需要旧行为可设为 `full`。
 - 工作区获取顺序：请求体 `workspace` → `local_cli.workspace` → 从系统提示 `<env> Working directory: ...` 自动识别（OpenCode 会写）→ `work_mode.workspace` → 网关当前目录。
-- 流式响应期间后台线程同时读取 CLI 的 stdout/stderr（避免长任务 stderr 管道写满卡死），并每 10 秒发送一次 SSE 注释心跳 `: keepalive`，长任务期间客户端不会因长时间无数据判定断流；客户端断开时会立即杀掉 CLI 进程。
+- 流式响应期间后台线程同时读取 CLI 的 stdout/stderr（避免长任务 stderr 管道写满卡死），并每 10 秒发送一次 SSE 注释心跳 `: keepalive`，长任务期间客户端不会因长时间无数据判定断流；客户端断开时会立即杀掉 CLI 进程。`local_cli.timeout_seconds` 默认 1800 秒；如果任务超时被网关杀掉，豆包云端任务可能仍会继续跑完，客户端重试会再开一个豆包对话——所以不要在长任务未返回前手动重发，必要时把超时调大。
 - 说明：豆包 CLI 的 `--output-format stream-json` 不输出隐藏思考正文（豆包工作模式服务端也仅下发 `cot_ui_style=summary` 的阶段标题，不提供完整 CoT），所以 `/v1/local` 拿不到完整思考内容；需要 `reasoning_content`（阶段标题）时请走 `/v1` 号池工作模式。
 
 **会话续接（不重复新建豆包对话）**：
@@ -420,7 +420,7 @@ r = client.chat.completions.create(
 | `local_cli.enabled` / `local_cli.bin` | 是否开启本地 CLI 端点；CLI 可执行文件（默认 `doubao`，找不到自动搜索 nvm 目录） |
 | `local_cli.workspace` | 本地任务默认工作区（空则回退 `work_mode.workspace`，再回退进程当前目录） |
 | `local_cli.permission_mode` | CLI 权限模式：`ask_always` / `ask_risky` / `always_allow`（默认） |
-| `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 600 秒）与附加 CLI 参数 |
+| `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 1800 秒；Agent 长任务建议保持 ≥900）与附加 CLI 参数 |
 | `local_cli.continue_session` / `local_cli.session_ttl_hours` | 同一对话自动 `--resume` 续接 CLI 会话（默认开启，映射 TTL 默认 72 小时） |
 
 ## 🖥 控制台
