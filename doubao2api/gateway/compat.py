@@ -681,10 +681,16 @@ class ToolStreamFilter:
         out = []
         while True:
             if not self.in_tag:
-                m = _TOOL_TAG_RE.search(self.pending)
-                if m:
-                    out.append(self.pending[:m.start()])
-                    self.pending = self.pending[m.end():]
+                m_open = _TOOL_TAG_RE.search(self.pending)
+                m_close = _TOOL_CLOSE_RE.search(self.pending)
+                if m_close and (not m_open or m_close.start() < m_open.start()):
+                    # 孤立的 </doubao_tool_call>（模型复读 / 上一轮泄漏）直接丢弃，不输出给客户端
+                    out.append(self.pending[:m_close.start()])
+                    self.pending = self.pending[m_close.end():]
+                    continue
+                if m_open:
+                    out.append(self.pending[:m_open.start()])
+                    self.pending = self.pending[m_open.end():]
                     self.in_tag = True
                     continue
                 keep = _partial_open_len(self.pending)
@@ -701,24 +707,28 @@ class ToolStreamFilter:
             parsed = self._parse_payload(raw_body)
             if parsed:
                 self.calls.extend(parsed)
-            else:
+            elif raw_body.strip():
                 out.append(TOOL_CALL_OPEN_TAG + raw_body + TOOL_CALL_CLOSE_TAG)
+            # 空标签块（只有空白）直接丢弃
         return "".join(out)
 
     def flush(self):
         rem = ""
         if self.in_tag:
-            parsed = self._parse_payload(self.pending)
-            if parsed:
-                self.calls.extend(parsed)
-            else:
-                rem = TOOL_CALL_OPEN_TAG + self.pending
+            if self.pending.strip():
+                parsed = self._parse_payload(self.pending)
+                if parsed:
+                    self.calls.extend(parsed)
+                else:
+                    rem = TOOL_CALL_OPEN_TAG + self.pending
+            # 空/纯空白标签块丢弃
         else:
-            rem = self.pending
+            p = self.pending
+            if p and not (p.startswith("<") and _partial_open_len(p) == len(p)):
+                rem = p
         self.pending = ""
         self.in_tag = False
         return rem, list(self.calls)
-
 
 def _partial_prefix_len(s, tag):
     maxn = min(len(s), len(tag) - 1)

@@ -2,6 +2,7 @@
 """豆包协议：请求构造 + SSE 解析（等价 internal/doubao/doubao.go）。"""
 import hashlib
 import json
+import re
 import queue
 import time
 
@@ -53,6 +54,9 @@ def _clip_head_tail(s, max_runes):
 def _format_msg_body(m):
     sb = []
     t = msg_text(m).strip()
+    if t and str(m.get("role") or "").strip().lower() == "assistant":
+        # 清理历史 assistant 内容里可能残留/泄漏的工具标签，避免模型在后续轮次复读 </doubao_tool_call>
+        t = re.sub(r"<\s*/?\s*(?:doubao_)?tool_call\s*>", "", t).strip()
     if t:
         sb.append(t)
     for tc in (m.get("tool_calls") or []):
@@ -171,6 +175,7 @@ def build_body(req, model_key, o):
 
     images = o.get("images") or []
     last_parts = []
+    has_tool_result = False
     has_img = bool(images)
     if last_turn_start < last_turn_end:
         for i in range(last_turn_start, last_turn_end):
@@ -180,15 +185,21 @@ def build_body(req, model_key, o):
             t = msg_text(m).strip()
             role = str(m.get("role") or "").strip().lower()
             if role == "tool":
+                has_tool_result = True
                 hdr = "[工具返回"
                 if m.get("name"):
                     hdr += " name=" + str(m["name"])
                 if m.get("tool_call_id"):
                     hdr += " id=" + str(m["tool_call_id"])
                 hdr += "]\n"
-                last_parts.append(hdr + t)
+                last_parts.append(hdr + (t or "(工具无输出)"))
             elif t:
                 last_parts.append(t)
+    if has_tool_result:
+        last_parts.append(
+            "[系统提示] 以上是工具执行结果。请基于结果继续完成任务："
+            "如需继续调用工具，请输出完整、合法的 <doubao_tool_call>{\"name\":\"...\",\"arguments\":{...}}</doubao_tool_call> 块；"
+            "如果任务已完成或无法继续，请直接给出最终回答，不要只输出空标签或闭合标签。")
     last_user = "\n\n".join(last_parts)
     if last_turn_start >= last_turn_end or (not last_user and not has_img):
         raise ValueError("缺少 user 消息")

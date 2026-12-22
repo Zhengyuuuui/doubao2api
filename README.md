@@ -248,6 +248,7 @@ curl -s http://127.0.0.1:8800/v1/responses \
 - 把 `role:"tool"` / `tool_result` 的结果回传后，网关继续与模型多轮对话；
 - 支持 `tool_choice`：`auto` / `none` / `required` / `tool:<name>`，以及 Anthropic 的 `any` / `tool`。
 - JSON 容错：未转义换行、非法反斜杠转义（如 `\s` / `\d`）、**字符串里漏转义的双引号**、尾随逗号、被截断的 JSON（未闭合字符串 / 括号不配对）、标签内混入说明文字等都会自动修复补全再解析，避免工具调用被丢弃或标签泄漏到正文；解析异常 / 孤立代理字符会安全降级，不会抛异常掐断 SSE 流。
+- 标签清洗：模型复读的孤立 `</doubao_tool_call>`、空的 `<doubao_tool_call></doubao_tool_call>` 块会自动丢弃，历史消息里泄漏的工具标签也会在压平时清掉，避免出现在正文里；工具结果续轮会附带续接提示。
 - 格式兼容：`<doubao_tool_call>` / `<tool_call>` 及标签内空白变体；`arguments` 支持对象 / 字符串 / 代码块、`args`/`input`/`params` 别名；支持嵌套 `{"function": {...}}`、`{"tool_calls": [...]}`、Python 单引号字典，以及非流式下模型漏写标签的纯 JSON 调用。
 
 ### 图片上传与识图
