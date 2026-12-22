@@ -335,6 +335,10 @@ r = client.chat.completions.create(
 | `permission_mode`（默认 `always_allow`） | `--permission-mode` |
 | （固定） | `--output-format stream-json` |
 
+> **给其他 Agent / 客户端用**：Base URL 要指向 `http://127.0.0.1:8800/v1/local`（**不是** `/v1`；`/v1` 是号池 + 提示词工具桥）。客户端发来的 `tools` 不会透传给 CLI，由 CLI 自带工具（Bash/Read/Write/Edit 等）在工作区本地执行，返回最终文本与思考过程（非流式响应的 `local_cli.tool_calls` 里有工具调用摘要）。
+>
+> 工作区获取顺序：请求体 `workspace` → `X-Local-Workspace` 请求头 / `?workspace=` → `local_cli.workspace` → `work_mode.workspace` → 网关当前目录；像 opencode 这类不发送自定义字段的客户端，请把 `local_cli.workspace` 配成项目目录，或通过客户端支持的自定义 Header 传 `X-Local-Workspace`。
+
 **输出事件映射**：
 
 - `stream_event` 的 `content_block_delta.text_delta` → 流式 `delta.content`；`thinking_delta` → `delta.reasoning_content`；

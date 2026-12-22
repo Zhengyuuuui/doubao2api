@@ -140,6 +140,14 @@ def resolve_model(cfg, name):
     aliases = cfg.get("model_aliases", {})
     if name in aliases and aliases[name]:
         return aliases[name]
+    # 大小写 / 首尾空白兜底：如客户端写 GLM-5.3-Flash，配置里是 glm-5.3-flash
+    low = str(name).strip().lower()
+    for m in (cfg.get("models") or []):
+        if str(m).lower() == low and aliases.get(m):
+            return aliases[m]
+    for k, v in aliases.items():
+        if str(k).lower() == low and v:
+            return v
     return name
 
 

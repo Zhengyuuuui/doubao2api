@@ -728,6 +728,11 @@ def build_app():
             return JSONResponse({"error": {"message": "请求体必须是 JSON 对象",
                                            "type": "invalid_request_error"}},
                                 status_code=400)
+        # 兼容不发送 workspace 字段的客户端（如 opencode）：可用 X-Local-Workspace 头或 ?workspace= 指定
+        ws_hint = (request.headers.get("x-local-workspace")
+                   or request.query_params.get("workspace") or "").strip()
+        if ws_hint and not (body.get("workspace") or "").strip():
+            body["workspace"] = ws_hint
         try:
             local_cli.build_command(cfg, body)
         except Exception as e:
