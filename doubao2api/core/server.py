@@ -895,7 +895,7 @@ class Server:
         st = self._get_conv(conv_key)
 
         base_opts = {
-            "bot_id": wm["bot_id"], "mode_id": wm["mode_id"],
+            "bot_id": wm["bot_id"], "mode_id": (wm["mode_id"] if work else ""),
             "reasoning_effort": meta["effort"],
             "memory_profile": mem_profile, "total_window": win_size,
             "enable_sandbox": wm["enable_sandbox"], "workspace": wm["workspace"],

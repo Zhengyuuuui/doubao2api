@@ -311,8 +311,9 @@ def build_body(req, model_key, o):
     init_ext = {
         "model_item_key": model_key,
         "reasoning_effort": o.get("reasoning_effort", ""),
-        "mode_id": o.get("mode_id", ""),
     }
+    if o.get("mode_id"):
+        init_ext["mode_id"] = o["mode_id"]
     if agent_tools:
         # 仅显式开启本地 Agent 桥接时才下发本地桌面任务参数；普通 API 模式下切不可下发，
         # 否则豆包会尝试连接不存在的本地设备，表现为长时间无输出或「出了点问题」。
@@ -332,12 +333,13 @@ def build_body(req, model_key, o):
         "mention_plugin_list": "[]",
         "mention_ext": "[{}]",
         "conversation_mode": str(mode),
-        "mode_id": o.get("mode_id", ""),
         "model_item_key": model_key,
         "agent_mode": "1" if work else "0",
         "reasoning_effort": o.get("reasoning_effort", ""),
         "provider_id": "",
     }
+    if o.get("mode_id"):
+        opt["aggregate_params"]["mode_id"] = o["mode_id"]
 
     if work:
         opt_ext = {
