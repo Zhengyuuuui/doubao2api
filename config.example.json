@@ -94,7 +94,7 @@
     "step-5": "person-step-5"
   },
   "work_mode": {
-    "enabled": true,
+    "enabled": false,
     "bot_id": "7338286299411103781",
     "mode_id": "3",
     "reasoning_effort": "4",

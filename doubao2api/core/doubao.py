@@ -197,9 +197,8 @@ def build_body(req, model_key, o):
                 last_parts.append(t)
     if has_tool_result:
         last_parts.append(
-            "[系统提示] 以上是工具执行结果。请基于结果继续完成任务："
-            "如需继续调用工具，请输出完整、合法的 <doubao_tool_call>{\"name\":\"...\",\"arguments\":{...}}</doubao_tool_call> 块；"
-            "如果任务已完成或无法继续，请直接给出最终回答，不要只输出空标签或闭合标签。")
+            "[继续] 基于工具结果继续：需调用工具请输出完整 <doubao_tool_call>{\"name\":\"...\",\"arguments\":{...}}</doubao_tool_call>；"
+            "否则直接给出最终回答。")
     last_user = "\n\n".join(last_parts)
     if last_turn_start >= last_turn_end or (not last_user and not has_img):
         raise ValueError("缺少 user 消息")
@@ -226,10 +225,9 @@ def build_body(req, model_key, o):
             if names:
                 shown = names[:12] + (["..."] if len(names) > 12 else [])
                 tool_hint = "（可用外部工具：" + ", ".join(shown) + "）"
-            reminder = ("[重要执行约束] 严禁调用豆包自带的 bash/终端/文件/沙箱/skill 工具（那是豆包自己的隔离容器，"
-                        "不是用户的真实服务器或工作区）。如需执行命令或操作文件，必须且只能直接输出 " +
+            reminder = ("[约束] 不要调用豆包内置沙箱/文件/bash 工具；需要操作外部环境时只输出 " +
                         TOOL_CALL_OPEN_TAG + '{"name":"工具名","arguments":{...}}' + TOOL_CALL_CLOSE_TAG +
-                        " 调用外部工具" + tool_hint + "；若无需调工具，请直接输出纯文本回答。")
+                        " 调用外部工具" + tool_hint + "；否则直接回答。")
             if tool_choice == "required":
                 reminder = ("[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须至少调用一个外部工具" + tool_hint +
                             "，且只能使用 " + TOOL_CALL_OPEN_TAG + '{"name":"工具名","arguments":{...}}' +

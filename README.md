@@ -116,7 +116,7 @@ Base URL 可以填 `http://127.0.0.1:8800/v1` 或 `http://127.0.0.1:8800/v1/pool
 | 网页对话 | `false` | 豆包网页版普通对话 |
 | 工作模式 | `true` | 办公 / Agent 模式，带 `bot_id`、`mode_id`、上下文窗口等参数 |
 
-- `work_mode` 可放在请求顶层，或放在 `metadata.work_mode`；不传时取 `config.json` 的 `work_mode.enabled`。
+- `work_mode` 可放在请求顶层，或放在 `metadata.work_mode`；不传时取 `config.json` 的 `work_mode.enabled`（示例配置默认 `false` → 普通网页对话；若为 `true`，豆包会把会话当作工作模式，在客户端里显示为「工作 / 云电脑」）。
 - 请求里给的 `work_mode` 优先生效，不需要改配置或重启。
 - 会话按模式隔离（网页对话与工作模式不共用同一个上游会话 ID）。
 - 纯 API 模式下不下发本地桌面任务参数，并在首轮附带约束文本，避免模型去调用豆包内置沙箱而卡住。
@@ -251,6 +251,14 @@ curl -s http://127.0.0.1:8800/v1/responses \
 - 标签清洗：模型复读的孤立 `</doubao_tool_call>`、空的 `<doubao_tool_call></doubao_tool_call>` 块会自动丢弃，历史消息里泄漏的工具标签也会在压平时清掉，避免出现在正文里；工具结果续轮会附带续接提示。
 - 格式兼容：`<doubao_tool_call>` / `<tool_call>` 及标签内空白变体；`arguments` 支持对象 / 字符串 / 代码块、`args`/`input`/`params` 别名；支持嵌套 `{"function": {...}}`、`{"tool_calls": [...]}`、Python 单引号字典，以及非流式下模型漏写标签的纯 JSON 调用。
 
+> **为什么豆包对话页面里能看到 `[API工具调用协议]`、历史压平文本和 `[工具返回]`？**
+>
+> 豆包的 `/chat/completion` 是网页版聊天/Agent 后端，**没有原生 `tools` / `system` 角色的隐藏通道**：任何系统指令、工具 schema、历史消息都只能拼进用户消息正文里发给上游，因此会原样出现在豆包网页/客户端的对话记录中（且首条消息标题可能变成 `API工具调用协议`）。这是提示词工具桥的固有代价，不是前端展示了多余数据。
+>
+> 想要「豆包页面里只看到我发的内容」：
+> - 纯聊天（不带 `tools`）且 `work_mode=false` 时，不会注入工具协议与工作模式约束；首轮之后的续轮只发本轮 user 消息（前提是会话已绑定，或客户端传 `user`/`metadata.conversation_id`）；
+> - 需要真正的本地工具执行又不想在豆包会话里看到协议文本，可用 `/v1/local/*`（官方豆包 CLI 自己执行工具），或使用豆包官方 MCP Connector（由豆包自己调度工具）。
+
 ### 图片上传与识图
 
 在消息里带图片即可，网关自动完成「抓取校验 → 上传豆包 ImageX → 注册为资源附件」四步（AWS4 签名）：
@@ -380,7 +388,7 @@ r = client.chat.completions.create(
 | `upstream.timeout_seconds` / `heartbeat_seconds` | 上游超时与 SSE 心跳间隔 |
 | `upstream.flatten_history` | 首轮是否把历史消息压平拼接 |
 | `upstream.a_bogus` / `sign_command` | 需要签名时使用（默认留空） |
-| `work_mode.enabled` | 默认模式：`true` 工作模式 / `false` 网页对话 |
+| `work_mode.enabled` | 默认模式：`false` 网页对话（普通聊天，示例配置默认） / `true` 工作模式（会显示为工作模式/云电脑） |
 | `work_mode.bot_id` / `mode_id` / `reasoning_effort` | 工作模式默认参数 |
 | `work_mode.memory_profile` / `total_window_size` / `workspace` | 默认上下文窗口与工作区（可被 `model_params` 覆盖） |
 | `models` / `model_aliases` / `model_params` | 模型清单、友好名 → 上游 `model_item_key`、展示信息 |
