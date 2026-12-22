@@ -459,6 +459,8 @@ r = client.chat.completions.create(
 | 号池对话 / OpenAI·Anthropic·Responses 协议兼容（推荐） | `http://127.0.0.1:8800/v1`（或 `http://127.0.0.1:8800/v1/pool`） | `/v1/models` 或 `/v1/pool/models` → 20 个号池模型 |
 | 本地 CLI（官方 `doubao` 执行本地工具） | `http://127.0.0.1:8800/v1/local` | `/v1/local/models` → CLI 的模型列表（依赖 CLI 已登录） |
 
+> 有些客户端会在 Base URL 不是以 `/v1` 结尾时自动拼成 `<Base URL>/v1/models`（例如填 `http://127.0.0.1:8800/v1/local` 会请求 `/v1/local/v1/models`）。网关已内置兼容别名：`/v1/local/v1/*` 与 `/local/v1/*` 等价于 `/v1/local/*`，因此 Base URL 填 `http://127.0.0.1:8800/v1/local` 或 `http://127.0.0.1:8800/v1/local/v1` 都可以；**不要改成 `/v2`**，客户端仍会自动补 `/v1`。
+
 常见错误示例（都会触发该报错）：
 
 - ❌ `http://127.0.0.1:8800` → 客户端会请求 `/models`（404）

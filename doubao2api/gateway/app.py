@@ -705,17 +705,25 @@ def build_app():
         return JSONResponse(payload, status_code=status)
 
     # ---------- 本地执行：把本机 doubao CLI 包装成 OpenAI 兼容端点（/v1/local/*）----------
+    # 兼容部分客户端：Base URL 不以 /v1 结尾时会自动补成 <base>/v1/models、<base>/v1/chat/completions，
+    # 所以同时接受 /v1/local/v1/*（以及误写成 /local/v1/*）的别名。
     @app.get("/v1/local/status")
+    @app.get("/v1/local/v1/status")
+    @app.get("/local/v1/status")
     def local_cli_status(request: Request):
         _pool_auth(request)
         return local_cli.status(cfg)
 
     @app.get("/v1/local/models")
+    @app.get("/v1/local/v1/models")
+    @app.get("/local/v1/models")
     def local_cli_models(request: Request):
         _pool_auth(request)
         return local_cli.list_models(cfg)
 
     @app.post("/v1/local/chat/completions")
+    @app.post("/v1/local/v1/chat/completions")
+    @app.post("/local/v1/chat/completions")
     async def local_cli_chat(request: Request):
         key_id = _pool_auth(request)
         try:
