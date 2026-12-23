@@ -51,9 +51,11 @@
     "auto",
     "doubao-2.1-lite",
     "doubao-2.1-pro",
+    "doubao-2.1-turbo",
     "deepseek-v4-flash",
     "deepseek-v4-pro",
     "kimi-k3",
+    "kimi-k3.2-flash",
     "kimi-k3.1-pro",
     "kimi-k3.1-pro-fast",
     "glm-5.3",
@@ -91,7 +93,9 @@
     "minimax-m4-fast": "person-minimax-m4-highspeed",
     "mimo-v2.6-pro": "person-mimo-v2-6-pro",
     "mimo-v2.6-flash": "person-mimo-v2-6-flash",
-    "step-5": "person-step-5"
+    "step-5": "person-step-5",
+    "kimi-k3.2-flash": "person-kimi-k3-2-flash",
+    "doubao-2.1-turbo": "4"
   },
   "work_mode": {
     "enabled": false,
@@ -257,6 +261,20 @@
       "ratio": "0.38x",
       "memory_profile": "300k_230",
       "total_window_size": "300000"
+    },
+    "kimi-k3.2-flash": {
+      "display": "Kimi K3.2 Flash",
+      "item_id": "10001",
+      "ratio": "—",
+      "memory_profile": "300k_230",
+      "total_window_size": "300000"
+    },
+    "doubao-2.1-turbo": {
+      "display": "豆包 2.1 Turbo",
+      "item_id": "4",
+      "ratio": "—",
+      "memory_profile": "256k",
+      "total_window_size": "256000"
     }
   },
   "keepalive": {

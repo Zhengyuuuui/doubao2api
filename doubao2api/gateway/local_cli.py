@@ -339,13 +339,22 @@ def service_snapshot(cfg):
         proc_alive = bool(proc is not None and proc.poll() is None)
         if proc is not None and not proc_alive:
             try:
-                _SERVICE["last_error"] = "service-start 进程已退出（code=%s）" % proc.returncode
+                rc = proc.returncode
             except Exception:
-                pass
+                rc = None
             _SERVICE["proc"] = None
             proc = None
+        else:
+            rc = None
         pids = _service_pids()
         running = bool(proc_alive or pids)
+        if running:
+            if _SERVICE.get("last_error") and (proc_alive or pids):
+                err = str(_SERVICE.get("last_error") or "")
+                if err.startswith("service-start 进程已退出") or err.startswith("service-start"):
+                    _SERVICE["last_error"] = ""
+        elif rc not in (None, 0):
+            _SERVICE["last_error"] = "service-start 进程已退出（code=%s）" % rc
         started_at = float(_SERVICE.get("started_at") or 0.0)
         return {
             "enabled": bool(lc.get("enabled", True)),
@@ -473,6 +482,54 @@ def service_manager_start(cfg):
                                   daemon=True, name="cli-service-keepalive")
         _SERVICE["thread"] = thread
         thread.start()
+
+
+def _synthetic_title(req):
+    """识别 OpenCode 等客户端的「生成会话标题」辅助请求并本地返回标题。
+
+    OpenCode 新建会话后会额外调用一次模型生成线程标题（system 提示含
+    "You are a title generator"）。如果把它转发给 CLI，就会额外拉起一个 CLI 任务并
+    在豆包里冒出一个完全多余的对话。这里直接本地生成标题返回，不调用 CLI、不建会话。
+    返回 None 表示不是标题请求。
+    """
+    msgs = req.get("messages") if isinstance(req, dict) else None
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    sys_texts, user_texts = [], []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").strip().lower()
+        t = _msg_text(m)
+        if role in ("system", "developer"):
+            sys_texts.append(t)
+        elif role == "user":
+            user_texts.append(t)
+    low_sys = "\n".join(sys_texts).lower()
+    low_user = (user_texts[-1] if user_texts else "").lower()
+    is_title = any(k in low_sys for k in (
+        "title generator", "thread title", "generate a brief title", "generate a title")) \
+        or any(k in low_user for k in (
+            "generate a brief title", "generate a title for this conversation", "thread title"))
+    if not is_title:
+        return None
+    content = "\n".join(user_texts).strip()
+    cands = []
+    for ln in (content or "").replace("\r", "\n").split("\n"):
+        s = ln.strip().strip("#>*- ").strip()
+        if not s:
+            continue
+        m = re.match(r"^(?:user|用户|human|提问|问题)\s*[:：]\s*(.+)$", s, re.I)
+        if m:
+            cands.insert(0, m.group(1).strip())
+            break
+        cands.append(s)
+    raw = cands[0] if cands else ""
+    raw = re.sub(r"```.*?```", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip(" .,:;，。：；")
+    if not raw:
+        return "新会话"
+    return raw[:40] + ("…" if len(raw) > 40 else "")
 
 
 def build_command(cfg, req, allow_resume=True):
@@ -620,6 +677,19 @@ def stream_chat(cfg, srv, req, key_id):
     stdout/stderr，避免 stderr 管道写满导致 CLI 卡死或客户端因长时间无数据判定断流。
     """
     started = time.time()
+    title = _synthetic_title(req)
+    if title is not None:
+        try:
+            display_model = _resolve_cli_model(cfg, req)[0]
+        except Exception:
+            display_model = req.get("model") or "doubao"
+        chunk_id = "chatcmpl-cli-title-" + short_hash(title + str(time.time()))
+        created = int(time.time())
+        yield _chunk(chunk_id, created, display_model, {"role": "assistant", "content": ""})
+        yield _chunk(chunk_id, created, display_model, {"content": title})
+        yield _chunk(chunk_id, created, display_model, {}, "stop")
+        yield "data: [DONE]\n\n"
+        return
     timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
     hb_interval = float(_cfg_cli(cfg).get("heartbeat_seconds") or 10)
     role_sent = False
@@ -831,7 +901,27 @@ def stream_chat(cfg, srv, req, key_id):
 def chat_whole(cfg, srv, req, key_id):
     """非流式调用，返回 (payload_dict, err_str)。同对话自动 --resume 续接 CLI 会话。"""
     started = time.time()
-    timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
+    title = _synthetic_title(req)
+    if title is not None:
+        try:
+            display_model = _resolve_cli_model(cfg, req)[0]
+        except Exception:
+            display_model = req.get("model") or "doubao"
+        prompt_tokens = estimate_prompt_tokens(req)
+        comp_tokens = int(len(title) / 1.7 + 0.5) or 1
+        return {
+            "id": "chatcmpl-cli-title-" + short_hash(title + str(time.time())),
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": display_model,
+            "system_fingerprint": "fp_doubao2api",
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": title},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": comp_tokens,
+                      "total_tokens": prompt_tokens + comp_tokens},
+            "local_cli": {"title_only": True, "session_id": "", "workspace": ""},
+        }, None
     info = None
     p = None
     events = []

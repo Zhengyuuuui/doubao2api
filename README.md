@@ -119,7 +119,7 @@ print(resp.choices[0].message.content)
 
 Base URL 可以填 `http://127.0.0.1:8800/v1` 或 `http://127.0.0.1:8800/v1/pool`：
 
-- `/v1/models` 返回号池模型（20 个，与控制台「模型」页一致）；
+- `/v1/models` 返回号池模型（22 个，与控制台「模型」页一致，已对齐豆包上游最新模型清单）；
 - `/v1/chat/completions` 收到号池模型时自动走号池，支持 `stream`、`work_mode`、`tools`、`reasoning_effort`、图片、`max_tokens`、`stream_options.include_usage`。
 
 ### 2. 网页对话 vs 工作模式
@@ -152,9 +152,11 @@ Base URL 可以填 `http://127.0.0.1:8800/v1` 或 `http://127.0.0.1:8800/v1/pool
 | `auto` | 自动 | 免费 | 256k |
 | `doubao-2.1-lite` | 豆包 2.1 Lite | 限时 0.01x | 256k |
 | `doubao-2.1-pro` | 豆包 2.1 Pro | 0.65x | 256k |
+| `doubao-2.1-turbo` | 豆包 2.1 Turbo | — | 256k |
 | `deepseek-v4-flash` | DeepSeek V4.1 Flash | 限时 0.01x | 300k |
 | `deepseek-v4-pro` | DeepSeek V4 Pro | 0.46x | 300k |
 | `kimi-k3` | Kimi K3 | 1.48x | 300k |
+| `kimi-k3.2-flash` | Kimi K3.2 Flash | — | 300k |
 | `kimi-k3.1-pro` | Kimi K3.1 Pro | 0.95x | 300k |
 | `kimi-k3.1-pro-fast` | Kimi K3.1 Pro 高速 | 1.44x | 300k |
 | `glm-5.3` | GLM 5.3 | 0.80x | 300k |
@@ -352,7 +354,7 @@ r = client.chat.completions.create(
 - `assistant` 消息里的 `tool_use`（Bash / Write…）已由 CLI 在本地执行完毕，流式只输出最终回答；非流式额外在 `local_cli.tool_calls` 返回工具名、入参和结果摘要；
 - `result` 事件 → `finish_reason=stop` + `[DONE]`；超时、非零退出、无结果都会转成标准 error 事件。
 
-> `/v1/local/models` 返回的 `id` / `name` 已对齐控制台「模型」页（如 `auto` / 自动、`doubao-2.1-pro` / 豆包 2.1 Pro、`doubao-2.2-turbo` / 豆包 2.2 Turbo），不再直接暴露 CLI 的 `4` / `5` / `9` / `seed-*` / `person-*` 原生 ID；对应关系看每项的 `cli_model_id`。CLI 当前还额外有 `Kimi 3.2 Flash`、`Doubao 2.1 Turbo` 两个未列入网关清单的模型，需要的话可在 `config.json` 的 `model_aliases` + `models` 里自行添加。
+> `/v1/local/models` 返回的 `id` / `name` 已对齐控制台「模型」页（如 `auto` / 自动、`doubao-2.1-pro` / 豆包 2.1 Pro、`doubao-2.2-turbo` / 豆包 2.2 Turbo），不再直接暴露 CLI 的 `4` / `5` / `9` / `seed-*` / `person-*` 原生 ID；对应关系看每项的 `cli_model_id`。已补齐上游新增的 `Kimi K3.2 Flash`（`kimi-k3.2-flash`）与 `豆包 2.1 Turbo`（`doubao-2.1-turbo`），网关/控制台/CLI 三处模型清单现均为 22 个且与 `doubao model list` 一致。
 
 **发给 CLI 的提示词 & 工作区（默认 minimal）**：
 
@@ -480,7 +482,7 @@ r = client.chat.completions.create(
 
 | 你的客户端想用哪条链路 | Base URL 填这个 | 客户端实际请求的模型列表 |
 |---|---|---|
-| 号池对话 / OpenAI·Anthropic·Responses 协议兼容（推荐） | `http://127.0.0.1:8800/v1`（或 `http://127.0.0.1:8800/v1/pool`） | `/v1/models` 或 `/v1/pool/models` → 20 个号池模型 |
+| 号池对话 / OpenAI·Anthropic·Responses 协议兼容（推荐） | `http://127.0.0.1:8800/v1`（或 `http://127.0.0.1:8800/v1/pool`） | `/v1/models` 或 `/v1/pool/models` → 22 个号池模型 |
 | 本地 CLI（官方 `doubao` 执行本地工具） | `http://127.0.0.1:8800/v1/local` | `/v1/local/models` → CLI 的模型列表（依赖 CLI 已登录） |
 
 > 有些客户端会在 Base URL 不是以 `/v1` 结尾时自动拼成 `<Base URL>/v1/models`（例如填 `http://127.0.0.1:8800/v1/local` 会请求 `/v1/local/v1/models`）。网关已内置兼容别名：`/v1/local/v1/*` 与 `/local/v1/*` 等价于 `/v1/local/*`，因此 Base URL 填 `http://127.0.0.1:8800/v1/local` 或 `http://127.0.0.1:8800/v1/local/v1` 都可以；**不要改成 `/v2`**，客户端仍会自动补 `/v1`。
@@ -498,10 +500,10 @@ r = client.chat.completions.create(
 自查命令（出现报错时先用 curl 确认）：
 
 ```bash
-# 号池模型列表：应返回 object=list, data 20 个
+# 号池模型列表：应返回 object=list, data 22 个
 curl -s http://127.0.0.1:8800/v1/models -H 'Authorization: Bearer <你的密钥>' | head -c 200
 
-# 本地 CLI 模型列表：应返回 object=list，data 与控制台模型页一致（20 个）
+# 本地 CLI 模型列表：应返回 object=list，data 与控制台模型页一致（22 个）
 curl -s http://127.0.0.1:8800/v1/local/models -H 'Authorization: Bearer <你的密钥>' | head -c 200
 ```
 
