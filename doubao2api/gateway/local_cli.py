@@ -485,17 +485,21 @@ def service_manager_start(cfg):
 
 
 def _synthetic_title(req):
-    """识别 OpenCode 等客户端的「生成会话标题」辅助请求并本地返回标题。
+    """识别客户端（OpenCode CLI / OpenCode Desktop 2.x 等）的「生成会话标题」辅助请求并本地返回标题。
 
-    OpenCode 新建会话后会额外调用一次模型生成线程标题（system 提示含
-    "You are a title generator"）。如果把它转发给 CLI，就会额外拉起一个 CLI 任务并
-    在豆包里冒出一个完全多余的对话。这里直接本地生成标题返回，不调用 CLI、不建会话。
-    返回 None 表示不是标题请求。
+    标题请求如果转发给 CLI，会额外拉起一个 CLI 任务并在豆包里冒出一个多余的对话。
+    这里直接本地生成标题返回，不调用 CLI、不建会话。返回 None 表示不是标题请求。
     """
-    msgs = req.get("messages") if isinstance(req, dict) else None
+    if not isinstance(req, dict):
+        return None
+    msgs = req.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return None
     sys_texts, user_texts = [], []
+    for k in ("system", "instructions", "system_prompt"):
+        v = req.get(k)
+        if isinstance(v, str) and v.strip():
+            sys_texts.append(v)
     for m in msgs:
         if not isinstance(m, dict):
             continue
@@ -507,29 +511,78 @@ def _synthetic_title(req):
             user_texts.append(t)
     low_sys = "\n".join(sys_texts).lower()
     low_user = (user_texts[-1] if user_texts else "").lower()
-    is_title = any(k in low_sys for k in (
-        "title generator", "thread title", "generate a brief title", "generate a title")) \
-        or any(k in low_user for k in (
-            "generate a brief title", "generate a title for this conversation", "thread title"))
-    if not is_title:
+    all_user = "\n".join(user_texts).lower()
+    strong_sys = (
+        "title generator", "you name conversations", "thread title",
+        "generate a brief title", "generate a title for this conversation",
+        "reply with only the title",
+    )
+    strong_user = (
+        "generate a title for this conversation", "generate a brief title",
+        "here is the first message of the conversation", "reply with only the title",
+    )
+    if not (any(k in low_sys for k in strong_sys) or any(k in low_user for k in strong_user)):
         return None
     content = "\n".join(user_texts).strip()
-    cands = []
-    for ln in (content or "").replace("\r", "\n").split("\n"):
-        s = ln.strip().strip("#>*- ").strip()
-        if not s:
-            continue
-        m = re.match(r"^(?:user|用户|human|提问|问题)\s*[:：]\s*(.+)$", s, re.I)
-        if m:
-            cands.insert(0, m.group(1).strip())
-            break
-        cands.append(s)
-    raw = cands[0] if cands else ""
-    raw = re.sub(r"```.*?```", " ", raw)
+    mm = re.search(r"<message>\s*(.*?)\s*</message>", content, re.S | re.I)
+    if mm:
+        raw = mm.group(1).strip()
+    else:
+        lines = []
+        for ln in (content or "").replace("\r", "\n").split("\n"):
+            s = ln.strip()
+            if not s:
+                continue
+            if re.match(r"^(?:generate a title for this conversation|generate a brief title|"
+                        r"here is the first message of the conversation|reply with only the title)",
+                        s, re.I):
+                continue
+            lines.append(s)
+        raw = lines[0] if lines else ""
+    # 去掉常见的对话前缀（"用户：" / "User:" 等）
+    m2 = re.search(r"(?:^|\n)\s*(?:user|用户|human|提问|问题)\s*[:：]\s*(.+)", raw, re.I)
+    if m2:
+        raw = m2.group(1)
+    raw = re.sub(r"```.*?```", " ", raw, flags=re.S)
     raw = re.sub(r"\s+", " ", raw).strip(" .,:;，。：；")
     if not raw:
         return "新会话"
     return raw[:40] + ("…" if len(raw) > 40 else "")
+
+
+def _graceful_stop(proc, grace=5.0):
+    """优先发送 SIGINT 让 CLI 向豆包服务端发起取消（im_task_cancelled），超时才强杀。
+
+    直接 SIGKILL 的话 CLI 没机会发送取消请求，豆包端任务会继续跑完；SIGINT 会走
+    CLI 的 cancel 流程（实测约 1 秒内退出并出现 im_task_cancelled）。
+    """
+    try:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.send_signal(signal.SIGINT)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=grace)
+            return
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except Exception:
+            pass
+        _kill_quiet(proc)
+    except Exception:
+        pass
 
 
 def build_command(cfg, req, allow_resume=True):
@@ -691,7 +744,7 @@ def stream_chat(cfg, srv, req, key_id):
         yield "data: [DONE]\n\n"
         return
     timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
-    hb_interval = float(_cfg_cli(cfg).get("heartbeat_seconds") or 10)
+    hb_interval = float(_cfg_cli(cfg).get("heartbeat_seconds") or 3)
     role_sent = False
     chunk_id = None
     created = 0
@@ -758,7 +811,7 @@ def stream_chat(cfg, srv, req, key_id):
             while True:
                 if time.monotonic() > deadline:
                     timed_out = True
-                    _kill_quiet(proc)
+                    _graceful_stop(proc, grace=5.0)
                     break
                 try:
                     kind, line = q.get(timeout=0.5)
@@ -843,11 +896,7 @@ def stream_chat(cfg, srv, req, key_id):
                     break
         except GeneratorExit:
             aborted = True
-            _kill_quiet(proc)
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+            _graceful_stop(proc, grace=5.0)
             raise
         finally:
             if not aborted:

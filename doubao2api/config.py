@@ -59,7 +59,7 @@ def load_config(path):
     lc.setdefault("continue_session", True)
     lc.setdefault("session_ttl_hours", 72)
     lc.setdefault("prompt_mode", "minimal")
-    lc.setdefault("heartbeat_seconds", 10)
+    lc.setdefault("heartbeat_seconds", 3)
     lc.setdefault("service_keepalive", True)
     lc.setdefault("service_check_seconds", 60)
 
