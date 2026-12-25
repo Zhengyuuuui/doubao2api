@@ -304,16 +304,12 @@ _SERVICE = {
 
 
 def _service_pids():
-    """查找正在运行的 CLI 本地服务进程 PID。
-
-    覆盖 --service-start 前端包装进程，以及实际承担服务的 --type=service /
-    --type=service-daemon 进程（--service-start 前端在启动后会退出，只留后端）。
-    """
+    """查找 `--service-start` 前端包装进程 PID（不含普通 -p 任务共享的 --type=service）。"""
     pg = "/usr/bin/pgrep" if os.path.exists("/usr/bin/pgrep") else (shutil.which("pgrep") or "")
     if not pg:
         return []
     pids = set()
-    for pat in ("doubao --service-start", "doubao --type=service"):
+    for pat in ("doubao --service-start",):
         try:
             p = subprocess.run([pg, "-f", pat], capture_output=True, text=True, timeout=5)
             for tok in (p.stdout or "").split():
@@ -322,6 +318,31 @@ def _service_pids():
         except Exception:
             continue
     return sorted(pids)
+
+
+def _service_cli_status(cfg):
+    """调用 `doubao --service-status`；返回 (running, pid, text)。
+
+    注意：普通 `doubao -p` 任务运行时会拉起 `--type=service` 共享后端，但
+    `--service-status` 仍显示「未开启」；只有 `--service-start` 启动的远程控制
+    服务才显示「已开启（运行中）」。所以必须以此为准，不能靠 pgrep --type=service 判断。
+    """
+    try:
+        bin_path = find_bin(cfg)
+        p = subprocess.run([bin_path, "--service-status"], capture_output=True, text=True,
+                           errors="replace", timeout=10, env=_env_for_bin(bin_path))
+        out = (p.stdout or p.stderr or "").strip()
+    except Exception as e:
+        return False, 0, str(e)[:160]
+    running = ("已开启" in out) and ("未开启" not in out)
+    pid = 0
+    m = re.search(r"服务任务进程号\s*[:：]\s*(\d+)", out)
+    if m:
+        try:
+            pid = int(m.group(1))
+        except Exception:
+            pid = 0
+    return running, pid, out
 
 
 def _service_log_path():
@@ -337,6 +358,7 @@ def service_snapshot(cfg):
     with _SERVICE_LOCK:
         proc = _SERVICE.get("proc")
         proc_alive = bool(proc is not None and proc.poll() is None)
+        rc = None
         if proc is not None and not proc_alive:
             try:
                 rc = proc.returncode
@@ -344,40 +366,47 @@ def service_snapshot(cfg):
                 rc = None
             _SERVICE["proc"] = None
             proc = None
-        else:
-            rc = None
-        pids = _service_pids()
-        running = bool(proc_alive or pids)
-        if running:
-            if _SERVICE.get("last_error") and (proc_alive or pids):
-                err = str(_SERVICE.get("last_error") or "")
-                if err.startswith("service-start 进程已退出") or err.startswith("service-start"):
-                    _SERVICE["last_error"] = ""
-        elif rc not in (None, 0):
-            _SERVICE["last_error"] = "service-start 进程已退出（code=%s）" % rc
+        ready, status_pid, status_text = _service_cli_status(cfg)
+        wrapper_pids = _service_pids()
+        pids = sorted(set(wrapper_pids + ([status_pid] if status_pid else [])))
         started_at = float(_SERVICE.get("started_at") or 0.0)
+        age = time.time() - started_at if started_at else 9999.0
+        starting = bool(proc_alive and not ready and age < 120)
+        running = bool(ready or starting)
+        if ready:
+            if _SERVICE.get("last_error") and str(_SERVICE.get("last_error")).startswith("service-start"):
+                _SERVICE["last_error"] = ""
+        elif not proc_alive and rc not in (None, 0) and not starting:
+            _SERVICE["last_error"] = "service-start 进程已退出（code=%s）" % rc
         return {
             "enabled": bool(lc.get("enabled", True)),
             "keepalive": bool(lc.get("service_keepalive", True)),
             "check_seconds": float(lc.get("service_check_seconds") or 60),
             "running": running,
+            "ready": bool(ready),
+            "starting": starting,
             "pids": pids,
+            "status_pid": status_pid,
+            "status_text": status_text[:160],
             "started_by_gateway": bool(running and started_at),
             "paused": bool(_SERVICE.get("paused")),
             "started_at": started_at,
-            "uptime_seconds": int(time.time() - started_at) if (proc_alive and started_at) else 0,
+            "uptime_seconds": int(age) if (started_at and running) else 0,
             "last_check": float(_SERVICE.get("last_check") or 0.0),
             "error": str(_SERVICE.get("last_error") or ""),
         }
 
 
 def service_start(cfg):
-    """启动本机豆包 CLI 本地设备服务（后台常驻，供豆包工作模式本地电脑在线）。"""
+    """启动本机豆包 CLI 本地设备服务（后台常驻，供豆包工作模式/网页本地电脑使用）。"""
     with _SERVICE_LOCK:
         _SERVICE["paused"] = False
+        snap = service_snapshot(cfg)
+        if snap.get("running"):
+            return snap
         proc = _SERVICE.get("proc")
-        if (proc is not None and proc.poll() is None) or _service_pids():
-            return service_snapshot(cfg)
+        if proc is not None and proc.poll() is None:
+            return snap
         try:
             bin_path = find_bin(cfg)
             lc = _cfg_cli(cfg)
@@ -390,9 +419,11 @@ def service_start(cfg):
                 logf_file = open(log_path, "ab")
             except Exception:
                 logf_file = subprocess.DEVNULL
+            # CLI 校验：--service-start 不能与 --permission-mode 等业务参数同时使用，必须裸启动
+            cmd = [bin_path, "--service-start"]
             try:
                 proc = subprocess.Popen(
-                    [bin_path, "--service-start"],
+                    cmd,
                     stdin=subprocess.DEVNULL, stdout=logf_file, stderr=subprocess.STDOUT,
                     cwd=ws, env=_env_for_bin(bin_path), start_new_session=True,
                 )
@@ -411,13 +442,14 @@ def service_start(cfg):
 
 
 def service_stop(cfg):
-    """停止 CLI 本地服务，并暂停网关自动保活（直到再次手动/自动启动）。"""
+    """停止 CLI 本地远程控制服务，并暂停网关自动保活（不影响普通 -p 任务）。"""
     with _SERVICE_LOCK:
         _SERVICE["paused"] = True
         try:
             bin_path = find_bin(cfg)
         except Exception:
             bin_path = ""
+        _, status_pid, _ = _service_cli_status(cfg)
         if bin_path:
             try:
                 subprocess.run([bin_path, "--service-stop"], capture_output=True, text=True,
@@ -431,7 +463,7 @@ def service_stop(cfg):
                 proc.wait(timeout=3)
             except Exception:
                 _kill_quiet(proc)
-        for pid in _service_pids():
+        for pid in set(_service_pids() + ([status_pid] if status_pid else [])):
             try:
                 os.kill(pid, signal.SIGTERM)
             except Exception:
@@ -453,12 +485,10 @@ def _service_keepalive_loop(cfg):
             keep = bool(lc.get("service_keepalive", True))
             if keep and not _SERVICE.get("paused"):
                 snap = service_snapshot(cfg)
-                proc = _SERVICE.get("proc")
-                proc_alive = bool(proc is not None and proc.poll() is None)
-                if not snap.get("running") and not proc_alive:
-                    # 距上次启动至少 5 秒，避免启动即崩溃时疯狂重启
-                    if time.time() - float(_SERVICE.get("started_at") or 0.0) >= 5:
-                        service_start(cfg)
+                if not snap.get("running"):
+                    if not snap.get("starting"):
+                        if time.time() - float(_SERVICE.get("started_at") or 0.0) >= 5:
+                            service_start(cfg)
             interval = float(lc.get("service_check_seconds") or 60)
             if interval < 5:
                 interval = 5
@@ -1160,6 +1190,8 @@ def status(cfg):
         snap = service_snapshot(cfg)
         info["service_keepalive"] = snap["keepalive"]
         info["service_running"] = snap["running"]
+        info["service_ready"] = snap.get("ready", False)
+        info["service_starting"] = snap.get("starting", False)
         info["service_pids"] = snap["pids"]
     except Exception:
         pass

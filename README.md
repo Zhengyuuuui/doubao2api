@@ -365,7 +365,7 @@ r = client.chat.completions.create(
 
 **本地 CLI 服务保活（网关自动管理）**：
 
-- 网关内置 `cli-service-keepalive` 后台线程（`local_cli.service_keepalive=true`，默认开启）：每 `service_check_seconds`（默认 60 秒）检查本机豆包 CLI 本地服务进程（`doubao --service-start` / `--type=service`），不存在时自动拉起 `doubao --service-start`（首次初始化约 30～50 秒，进程日志写入 `cli_service.log`），保证豆包工作模式里的「本地电脑（MacBook Pro）」常驻在线。
+- 网关内置 `cli-service-keepalive` 后台线程（`local_cli.service_keepalive=true`，默认开启）：每 `service_check_seconds`（默认 60 秒）用 `doubao --service-status` 检查**远程控制服务**是否「已开启」——注意普通 `doubao -p` 任务也会起一个 `--type=service` 共享后端，但此时 `--service-status` 仍是「未开启」，所以不能按 `--type=service` 进程判断（否则长任务运行期间会误以为服务在线，网页「本地电脑」实际不可用并回退云电脑）。未开启时自动拉起 `doubao --service-start`（注意 CLI 不允许 `--service-start` 与 `--permission-mode` 等业务参数同用，必须裸启动）；首次初始化约 30～50 秒，日志写入 `cli_service.log`。
 - 控制台「号池 → 本地 CLI 服务（保活）」卡片可查看运行状态、PID、上次检查时间/错误，并可手动「启动 / 停止」；手动停止会暂停自动保活，直到再次点击启动。
 - 对应管理接口（仅回环或管理令牌）：`GET /api/local-cli/service`、`POST /api/local-cli/service/start`、`POST /api/local-cli/service/stop`；`GET /v1/local/status` 也会附带 `service_keepalive` / `service_running` / `service_pids`。
 
@@ -442,7 +442,7 @@ r = client.chat.completions.create(
 | `local_cli.timeout_seconds` / `local_cli.extra_args` | 单次本地任务超时（默认 1800 秒；Agent 长任务建议保持 ≥900）与附加 CLI 参数 |
 | `local_cli.continue_session` / `local_cli.session_ttl_hours` | 同一对话自动 `--resume` 续接 CLI 会话（默认开启，映射 TTL 默认 72 小时） |
 | `local_cli.prompt_mode` / `local_cli.heartbeat_seconds` | 提示词模式：`minimal`（默认，仅发本轮 user 消息）/ `full`；SSE 心跳间隔（默认 3 秒） |
-| `local_cli.service_keepalive` / `local_cli.service_check_seconds` | 网关自动保活本机 CLI 本地服务（默认开启，每 60 秒检查并在缺失时执行 `doubao --service-start`） |
+| `local_cli.service_keepalive` / `local_cli.service_check_seconds` | 网关自动保活本机 CLI 远程控制服务（默认开启，每 60 秒以 `--service-status` 判断并在缺失时执行 `doubao --service-start`） |
 
 ## 🖥 控制台
 

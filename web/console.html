@@ -1693,14 +1693,19 @@ table.data .empty{text-align:center;color:var(--text-3);padding:26px 14px}
       return;
     }
     const running = !!d.running;
-    q('#cliSvcInfo').textContent = (d.keepalive ? '保活已开启' : '保活已关闭') + ' · ' + (running ? '运行中' : '未运行');
-    q('#cliSvcInfo').className = 'chip ' + (running ? 'chip-ok' : (d.paused ? 'chip-idle' : 'chip-warn'));
-    let state = running
-      ? (d.started_by_gateway ? '由网关保活启动（常驻）' : '外部启动 / 已在运行')
-      : (d.paused ? '已手动停止（自动保活暂停）' : '未运行，保活线程会在下次检查时自动拉起');
+    const ready = !!d.ready;
+    const starting = !!d.starting;
+    const stateWord = ready ? '运行中' : (starting ? '启动中' : (running ? '运行中' : '未运行'));
+    q('#cliSvcInfo').textContent = (d.keepalive ? '保活已开启' : '保活已关闭') + ' · ' + stateWord;
+    q('#cliSvcInfo').className = 'chip ' + (ready ? 'chip-ok' : (starting ? 'chip-warn' : (d.paused ? 'chip-idle' : 'chip-warn')));
+    let state = ready
+      ? (d.started_by_gateway ? '已开启（远程控制服务运行中，网页本地电脑可用）' : '外部启动 / 已在运行')
+      : (starting ? '正在初始化（首次约 30～50 秒，完成后网页本地电脑可用）'
+        : (d.paused ? '已手动停止（自动保活暂停）' : '未运行，保活线程会在下次检查时自动拉起'));
     if (d.paused) state += ' · 自动保活已暂停';
     q('#cliSvcState').textContent = state;
-    q('#cliSvcPids').textContent = (d.pids && d.pids.length) ? d.pids.join(', ') : '—';
+    const showPids = (d.pids && d.pids.length) ? d.pids.join(', ') : (d.status_pid ? String(d.status_pid) : '—');
+    q('#cliSvcPids').textContent = showPids;
     const iv = Math.max(5, Math.round(d.check_seconds || 60));
     q('#cliSvcKeepalive').textContent = (d.keepalive ? '开启' : '关闭') + ' · 每 ' + iv + ' 秒检查' +
       (d.uptime_seconds ? ' · 已运行 ' + d.uptime_seconds + 's' : '');
