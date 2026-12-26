@@ -146,6 +146,29 @@ def _remember_session(key, session_id):
         _save_sessions()
 
 
+def _remember_info_session(info, session_id):
+    """保存映射：主 key（会话头/metadata 等）与 legacy hash key 双写，提高跨客户端/会话头变化时的续接率。"""
+    if not session_id or not isinstance(info, dict):
+        return
+    ck = info.get("conv_key")
+    if ck:
+        _remember_session(ck, session_id)
+    lk = info.get("legacy_key")
+    if lk and lk != ck:
+        _remember_session(lk, session_id)
+
+
+def _forget_info_session(info):
+    if not isinstance(info, dict):
+        return
+    ck = info.get("conv_key")
+    if ck:
+        _forget_session(ck)
+    lk = info.get("legacy_key")
+    if lk and lk != ck:
+        _forget_session(lk)
+
+
 def _forget_session(key):
     if not key:
         return
@@ -690,7 +713,7 @@ def build_command(cfg, req, allow_resume=True):
         "cmd": cmd, "env": _env_for_bin(bin_path), "workspace": ws,
         "display_model": display_model, "model_id": model_id,
         "permission_mode": pm, "prompt": prompt,
-        "conv_key": conv_key, "resume_session": resume_sid,
+        "conv_key": conv_key, "legacy_key": _base_conv_key(req), "resume_session": resume_sid,
     }
 
 
@@ -896,8 +919,7 @@ def stream_chat(cfg, srv, req, key_id):
                 t = ev.get("type")
                 if t == "system" and ev.get("session_id"):
                     session_id = ev["session_id"]
-                    if info.get("conv_key"):
-                        _remember_session(info["conv_key"], session_id)
+                    _remember_info_session(info, session_id)
                 elif t == "stream_event":
                     mid = ev.get("message_id") or ""
                     if mid:
@@ -966,7 +988,7 @@ def stream_chat(cfg, srv, req, key_id):
                   or (not result_ok and not emitted_text and not emitted_reason))
         # 续接失败（会话不存在/已失效）且此前尚未输出内容：清掉映射、整段重试一次新会话
         if failed and attempt == 0 and info.get("resume_session") and not emitted_text and not emitted_reason:
-            _forget_session(info["conv_key"])
+            _forget_info_session(info)
             continue
         if timed_out:
             yield _sse_error("本地任务超时（%ds）" % int(timeout))
@@ -983,8 +1005,8 @@ def stream_chat(cfg, srv, req, key_id):
             yield _sse_error("doubao CLI 没有返回结果" + (": " + truncate(detail, 200) if detail else ""))
             yield "data: [DONE]\n\n"
             return
-        if session_id and info.get("conv_key"):
-            _remember_session(info["conv_key"], session_id)
+        if session_id:
+            _remember_info_session(info, session_id)
         yield _chunk(chunk_id, created, display_model, {}, finish_reason)
         yield "data: [DONE]\n\n"
         lat = int((time.time() - started) * 1000)
@@ -1059,7 +1081,7 @@ def chat_whole(cfg, srv, req, key_id):
                 events.append(ev)
         any_ok_result = any(ev.get("type") == "result" and not ev.get("is_error") for ev in events)
         if attempt == 0 and info.get("resume_session") and not any_ok_result:
-            _forget_session(info["conv_key"])
+            _forget_info_session(info)
             continue
         break
 
@@ -1078,8 +1100,8 @@ def chat_whole(cfg, srv, req, key_id):
         t = ev.get("type")
         if t == "system" and ev.get("session_id"):
             session_id = ev["session_id"]
-            if info and info.get("conv_key"):
-                _remember_session(info["conv_key"], session_id)
+            if info:
+                _remember_info_session(info, session_id)
         elif t == "stream_event":
             if ev.get("message_id"):
                 streamed_msgs.add(ev["message_id"])
@@ -1137,8 +1159,8 @@ def chat_whole(cfg, srv, req, key_id):
         err = (p.stderr or "").strip()
         return None, "doubao CLI 没有返回内容" + (": " + truncate(err, 200) if err else "")
 
-    if session_id and info.get("conv_key"):
-        _remember_session(info["conv_key"], session_id)
+    if session_id:
+        _remember_info_session(info, session_id)
     prompt_tokens = estimate_prompt_tokens(req)
     comp_tokens = int(len(text + reasoning) / 1.7 + 0.5) or (1 if (text or reasoning) else 0)
     message = {"role": "assistant", "content": text}
