@@ -818,7 +818,7 @@ def stream_chat(cfg, srv, req, key_id):
         yield _chunk(chunk_id, created, display_model, {}, "stop")
         yield "data: [DONE]\n\n"
         return
-    timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 600)
+    timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 0)
     hb_interval = float(_cfg_cli(cfg).get("heartbeat_seconds") or 3)
     role_sent = False
     chunk_id = None
@@ -876,7 +876,7 @@ def stream_chat(cfg, srv, req, key_id):
         result_ok = False
         result_err_text = ""
         stderr_tail = []
-        deadline = time.monotonic() + timeout
+        deadline = (time.monotonic() + timeout) if timeout > 0 else None
         last_hb = time.monotonic()
         stdout_done = False
         timed_out = False
@@ -884,7 +884,7 @@ def stream_chat(cfg, srv, req, key_id):
 
         try:
             while True:
-                if time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() > deadline:
                     timed_out = True
                     _graceful_stop(proc, grace=5.0)
                     break
@@ -984,16 +984,16 @@ def stream_chat(cfg, srv, req, key_id):
 
         stderr = "\n".join(stderr_tail)
         full_text = "".join(emitted_text)
-        failed = (timed_out
-                  or (not result_ok and not emitted_text and not emitted_reason))
-        # 续接失败（会话不存在/已失效）且此前尚未输出内容：清掉映射、整段重试一次新会话
-        if failed and attempt == 0 and info.get("resume_session") and not emitted_text and not emitted_reason:
-            _forget_info_session(info)
-            continue
+        # 超时不能触发“清映射重试新会话”：否则会把正在执行的对话直接另起一个豆包会话。
         if timed_out:
             yield _sse_error("本地任务超时（%ds）" % int(timeout))
             yield "data: [DONE]\n\n"
             return
+        failed = (not result_ok and not emitted_text and not emitted_reason)
+        # 续接失败（会话不存在/已失效）且此前尚未输出内容：清掉映射、整段重试一次新会话
+        if failed and attempt == 0 and info.get("resume_session") and not emitted_text and not emitted_reason:
+            _forget_info_session(info)
+            continue
         if not saw_result and proc.returncode not in (0, None):
             msg_lines = (stderr or "").strip().splitlines()
             yield _sse_error("doubao CLI 退出码 %s: %s" % (
@@ -1047,6 +1047,8 @@ def chat_whole(cfg, srv, req, key_id):
                       "total_tokens": prompt_tokens + comp_tokens},
             "local_cli": {"title_only": True, "session_id": "", "workspace": ""},
         }, None
+    timeout = float(_cfg_cli(cfg).get("timeout_seconds") or 0)
+    run_timeout = timeout if timeout > 0 else None
     info = None
     p = None
     events = []
@@ -1057,15 +1059,13 @@ def chat_whole(cfg, srv, req, key_id):
             return None, str(e)
         try:
             p = subprocess.run(info["cmd"], capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=timeout, cwd=info["workspace"], env=info["env"])
+                               errors="replace", timeout=run_timeout, cwd=info["workspace"], env=info["env"])
         except subprocess.TimeoutExpired:
-            if attempt == 0 and info.get("resume_session"):
-                _forget_session(info["conv_key"])
-                continue
+            # 超时直接返回错误并保留会话映射，不另起新豆包会话
             return None, "本地任务超时（%ds）" % int(timeout)
         except Exception as e:
             if attempt == 0 and info.get("resume_session"):
-                _forget_session(info["conv_key"])
+                _forget_info_session(info)
                 continue
             return None, "启动 doubao CLI 失败: %s" % e
         events = []
