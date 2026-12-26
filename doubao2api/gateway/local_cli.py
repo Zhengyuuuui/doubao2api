@@ -72,8 +72,8 @@ def _save_sessions():
         pass
 
 
-def _conv_key(req):
-    """为本轮对话生成稳定的会话 key（同一对话的后续轮次保持一致）。"""
+def _base_conv_key(req):
+    """旧逻辑：metadata/顶层 session → user → 首条 user 消息哈希（不含客户端会话头）。"""
     if not isinstance(req, dict):
         return ""
     meta = req.get("metadata")
@@ -96,6 +96,19 @@ def _conv_key(req):
             if t:
                 return "h:" + hashlib.sha256(t.encode("utf-8")).hexdigest()[:24]
     return ""
+
+
+def _conv_key(req):
+    """为本轮对话生成稳定的会话 key（同一对话的后续轮次保持一致）。
+
+    优先使用客户端请求头带来的会话 ID（OpenCode Desktop 的 x-opencode-session /
+    x-session-id）；没有时退回 metadata / user / 首条 user 消息哈希。
+    """
+    if isinstance(req, dict):
+        csid = req.get("_client_session_id")
+        if isinstance(csid, str) and csid.strip():
+            return "cs:" + csid.strip()
+    return _base_conv_key(req)
 
 
 def _get_cached_session(cfg, key):
@@ -637,6 +650,15 @@ def build_command(cfg, req, allow_resume=True):
                     explicit = v.strip()
                     break
         resume_sid = explicit or _get_cached_session(cfg, conv_key)
+        # 旧映射兼容：以前 OpenCode 会话按「首条 user 消息哈希」存映射；接入会话请求头后
+        # key 变成 cs:xxx，若新 key 还没记录，尝试旧 key 并迁移到新 key，保证已有对话不被截断。
+        if not resume_sid and conv_key:
+            legacy_key = _base_conv_key(req)
+            if legacy_key and legacy_key != conv_key:
+                legacy_sid = _get_cached_session(cfg, legacy_key)
+                if legacy_sid:
+                    resume_sid = legacy_sid
+                    _remember_session(conv_key, legacy_sid)
 
     minimal = (lc.get("prompt_mode") or "minimal") != "full"
     prompt = ""
@@ -874,6 +896,8 @@ def stream_chat(cfg, srv, req, key_id):
                 t = ev.get("type")
                 if t == "system" and ev.get("session_id"):
                     session_id = ev["session_id"]
+                    if info.get("conv_key"):
+                        _remember_session(info["conv_key"], session_id)
                 elif t == "stream_event":
                     mid = ev.get("message_id") or ""
                     if mid:
@@ -1054,6 +1078,8 @@ def chat_whole(cfg, srv, req, key_id):
         t = ev.get("type")
         if t == "system" and ev.get("session_id"):
             session_id = ev["session_id"]
+            if info and info.get("conv_key"):
+                _remember_session(info["conv_key"], session_id)
         elif t == "stream_event":
             if ev.get("message_id"):
                 streamed_msgs.add(ev["message_id"])

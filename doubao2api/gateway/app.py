@@ -757,6 +757,13 @@ def build_app():
                    or request.query_params.get("workspace") or "").strip()
         if ws_hint and not (body.get("workspace") or "").strip():
             body["workspace"] = ws_hint
+        # OpenCode Desktop 每次请求都带稳定的会话头 x-opencode-session / x-session-id；
+        # 用它做会话映射 key，避免历史被压缩/首条消息变化后误判为新对话而新建豆包会话
+        csid = (request.headers.get("x-opencode-session")
+                or request.headers.get("x-session-id")
+                or request.headers.get("x-conversation-id") or "").strip()
+        if csid:
+            body["_client_session_id"] = csid
         try:
             local_cli.build_command(cfg, body)
         except Exception as e:

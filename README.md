@@ -376,10 +376,10 @@ r = client.chat.completions.create(
 **会话续接（不重复新建豆包对话）**：
 
 - 之前每次调用都是新的 `doubao -p`，所以每轮都会在豆包里新建对话；现在网关会按对话 key 缓存 CLI 的 `session_id`，后续轮次自动加 `--resume <session_id>` 续接原会话：
-  - 对话 key 优先级：`metadata.conversation_id` / `session_id`（顶层同名也可）→ 请求 `user` 字段 → 首条 `user` 消息哈希（多轮客户端携带完整 `messages` 时首条不变，最常用）；
+  - 对话 key 优先级：客户端会话请求头（OpenCode Desktop 的 `x-opencode-session` / `x-session-id` → `cs:<sessionId>`，最稳定，不受历史压缩/首条消息变化影响）→ `metadata.conversation_id` / `session_id`（顶层同名也可）→ 请求 `user` 字段 → 首条 `user` 消息哈希；新 key 未命中时会回退查找旧的「首条消息哈希」映射并自动迁移，兼容升级前的对话；
   - 续接时只把**本轮最新一条 user 消息**作为 `-p` 提示词（历史已在 CLI 会话中），首次/无映射时仍发送完整压平历史；
   - 旧会话失效（上游返回错误 / 非零退出）时会自动清掉映射并整段重试一次新会话；客户端断开流式连接会杀掉本次 CLI 进程释放会话；
-  - 映射写入项目根 `local_cli_sessions.json`（可用 `DOUBAO2API_LOCAL_SESSIONS` 改路径），默认 TTL 72 小时；`local_cli.continue_session=false` 可关闭；
+  - 映射写入项目根 `local_cli_sessions.json`（可用 `DOUBAO2API_LOCAL_SESSIONS` 改路径），并在收到 CLI 首个 `system` 事件（拿到 session_id）时**立即写入**，即使首轮执行中 bridge 被重启也不会丢失映射、不会在豆包里新开对话；默认 TTL 72 小时；`local_cli.continue_session=false` 可关闭；
   - 如需指定续接某个 CLI 会话，在请求体传 `local_session_id`（或 `resume_session_id`）；非流式响应里的 `local_cli.session_id` / `resumed` 可确认是否续接成功。
   - 注意：若客户端每轮只发一条全新的用户消息（例如把「继续」当新对话发）且不带 `metadata` / `user`，网关无法判断它属于旧会话，只能新建——这时请带上 `user` 或 `metadata.conversation_id`。
 
